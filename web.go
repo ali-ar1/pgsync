@@ -208,6 +208,16 @@ func basicAuth(user, pass string, next http.Handler) http.Handler {
 	})
 }
 
+// sameOrigin refuses cross-site posts: the browser sends basic auth on any
+// site's form post too.
+func sameOrigin(w http.ResponseWriter, r *http.Request) bool {
+	if origin := r.Header.Get("Origin"); origin != "" && origin != "https://"+r.Host && origin != "http://"+r.Host {
+		http.Error(w, "cross-site request refused", http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
 func (m *monitor) handler(user, pass string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
@@ -224,10 +234,17 @@ func (m *monitor) handler(user, pass string) http.Handler {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = subFormTemplate.Execute(w, m.snapshot())
 	})
+	mux.HandleFunc("POST /log/clear", func(w http.ResponseWriter, r *http.Request) {
+		if !sameOrigin(w, r) {
+			return
+		}
+		m.mu.Lock()
+		m.logs = nil
+		m.mu.Unlock()
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+	})
 	mux.HandleFunc("POST /sub", func(w http.ResponseWriter, r *http.Request) {
-		// Basic auth is sent by the browser on any site's form post; refuse cross-site posts.
-		if origin := r.Header.Get("Origin"); origin != "" && origin != "https://"+r.Host && origin != "http://"+r.Host {
-			http.Error(w, "cross-site request refused", http.StatusForbidden)
+		if !sameOrigin(w, r) {
 			return
 		}
 		if m.sub == nil {
@@ -357,7 +374,7 @@ tr.err td{background:#fdecea}
 {{else}}<tr><td colspan="12">none yet</td></tr>{{end}}
 </table>
 
-<h2>Log (errors in red)</h2>
+<h2>Log (errors in red) <form method="post" action="/log/clear" style="display:inline"><button type="submit">Clear log</button></form></h2>
 <table>{{range .Logs}}<tr{{if isErr .Text}} class="err"{{end}}><td style="width:150px">{{clock .At}}</td><td class="log">{{.Text}}</td></tr>
 {{else}}<tr><td>empty</td></tr>{{end}}</table>
 </main></body></html>

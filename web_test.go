@@ -38,3 +38,15 @@ func TestMonitorPanel(t *testing.T) {
 		t.Fatalf("page: %d\n%s", rec.Code, body)
 	}
 }
+
+func TestClearLog(t *testing.T) {
+	m := newMonitor("p")
+	m.logf("create %q failed", "x")
+	req := httptest.NewRequest("POST", "/log/clear", nil)
+	req.SetBasicAuth("admin", "secret1")
+	rec := httptest.NewRecorder()
+	m.handler("admin", "secret1").ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || len(m.snapshot().Logs) != 0 {
+		t.Fatalf("code=%d logs=%d", rec.Code, len(m.snapshot().Logs))
+	}
+}
