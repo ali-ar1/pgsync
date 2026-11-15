@@ -27,7 +27,7 @@ type monitor struct {
 	logs    []logLine     // newest last
 	total   syncer.Stats  // sums since start
 	ok, bad int
-	sub     *subWatch // nil outside "run"
+	subs    []*subWatch // empty outside "run"
 }
 
 type cycleRecord struct {
@@ -96,7 +96,7 @@ type snapshot struct {
 	Cycles  []cycleRecord // newest first
 	Logs    []logLine     // newest first
 	Now     time.Time
-	Sub     *subSnapshot
+	Subs    []subSnapshot
 }
 
 func (m *monitor) snapshot() snapshot {
@@ -114,9 +114,8 @@ func (m *monitor) snapshot() snapshot {
 		last := s.Cycles[0]
 		s.Last = &last
 	}
-	if m.sub != nil {
-		sub := m.sub.snapshot(s.Now)
-		s.Sub = &sub
+	for _, w := range m.subs {
+		s.Subs = append(s.Subs, w.snapshot(s.Now))
 	}
 	return s
 }
@@ -157,15 +156,21 @@ func (m *monitor) handler(user, pass string) http.Handler {
 			http.Error(w, "cross-site request refused", http.StatusForbidden)
 			return
 		}
-		if m.sub == nil {
+		if len(m.subs) == 0 {
 			http.Error(w, "subscription monitor is not running", http.StatusServiceUnavailable)
 			return
 		}
-		if err := m.sub.setURL(r.PostFormValue("url"), time.Now()); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
+		for _, sw := range m.subs {
+			raw := strings.TrimSpace(r.PostFormValue(fmt.Sprintf("url%d", sw.slot)))
+			if sw.snapshot(time.Now()).URL == raw {
+				continue
+			}
+			if err := sw.setURL(raw, time.Now()); err != nil {
+				http.Error(w, fmt.Sprintf("subscription %d: %v", sw.slot, err), http.StatusBadRequest)
+				return
+			}
+			m.logf("subscription %d changed to %q", sw.slot, maskSub(raw))
 		}
-		m.logf("subscription changed to %q", maskSub(r.PostFormValue("url")))
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
 	return basicAuth(user, pass, mux)
@@ -252,8 +257,9 @@ tr.err td{background:#fdecea}
  <div class="card">Usage added<b>{{gb .Total.UsageBytes}}</b></div>
 </div>
 
-{{with .Sub}}
-<h2>Subscription hosts · window {{clock .Cur.Start}} (ends in {{.EndsIn}}) · <a href="/sub">change subscription</a></h2>
+<p><a href="/sub">Change subscriptions</a></p>
+{{range .Subs}}{{if or .On .History}}
+<h2>Subscription {{.Slot}} hosts · window {{clock .Cur.Start}} (ends in {{.EndsIn}})</h2>
 {{if .On}}
 <div class="cards">
  <div class="card">Subscription<b style="font-size:14px">{{.Cur.Sub}}</b></div>
@@ -264,13 +270,13 @@ tr.err td{background:#fdecea}
 </div>
 {{if .Cur.LastErr}}<p class="bad"><b>Last fetch error:</b> {{.Cur.LastErr}}</p>{{end}}
 {{template "hosts" .Cur.Hosts}}
-{{else}}<p>Off. <a href="/sub">Set a subscription</a> to start counting hosts.</p>{{end}}
-{{if .History}}<h2>Previous windows</h2>
+{{else}}<p>Off.</p>{{end}}
+{{if .History}}<h2>Subscription {{.Slot}} · previous windows</h2>
 {{range $i, $w := .History}}{{if lt $i 30}}
 <details><summary>{{clock $w.Start}} → {{clock $w.End}} · {{$w.Sub}} · {{$w.Fetches}} fetches{{if $w.Failed}}, <span class="bad">{{$w.Failed}} failed</span>{{end}} · configs {{$w.MinConfigs}}–{{$w.MaxConfigs}} · {{len $w.Hosts}} hosts</summary>
 {{template "hosts" $w.Hosts}}</details>{{end}}{{end}}
 {{end}}
-{{end}}
+{{end}}{{end}}
 
 <h2>Recent cycles</h2>
 <table><tr><th>Time</th><th>Duration</th><th>Rebecca</th><th>Panel</th><th>Created</th><th>Adopted</th><th>Updated</th><th>Disabled</th><th>Resets</th><th>Usage</th><th>Errors</th><th>Result</th></tr>
@@ -291,10 +297,10 @@ var subFormTemplate = template.Must(template.New("sub").Parse(`<!doctype html>
 <title>pgsync · subscription</title>
 <style>body{font:14px system-ui,sans-serif;max-width:700px;margin:40px auto;padding:0 20px}input{width:100%;padding:8px;font:inherit;box-sizing:border-box}button{margin-top:10px;padding:8px 16px;font:inherit}</style>
 </head><body>
-<h2>Subscription to monitor</h2>
-<p>Fetched every 5 seconds; hosts are counted per 15-minute window. Changing it closes the current window (kept in history) and starts a new one. Leave empty to turn monitoring off.</p>
+<h2>Subscriptions to monitor</h2>
+<p>Each is fetched every 15 seconds; config hosts are counted per 15-minute window. Changing one closes its current window (kept in history) and starts a new one. Leave a field empty to turn it off.</p>
 <form method="post" action="/sub">
-<label for="url">Subscription address</label>
-<input id="url" name="url" type="url" value="{{with .Sub}}{{.URL}}{{end}}" placeholder="https://panel.example/sub/...">
-<button type="submit">Save</button> &nbsp;<a href="/">back</a>
+{{range .Subs}}<p><label for="url{{.Slot}}">Subscription {{.Slot}}</label>
+<input id="url{{.Slot}}" name="url{{.Slot}}" type="url" value="{{.URL}}" placeholder="https://panel.example/sub/..."></p>
+{{end}}<button type="submit">Save</button> &nbsp;<a href="/">back</a>
 </form></body></html>`))

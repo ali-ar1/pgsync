@@ -18,10 +18,10 @@ import (
 func b64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
 
 func TestParseSubFormats(t *testing.T) {
-	a := "vless://id@146.75.57.238:443/?encryption=none&security=tls#DE%201"
-	b := "trojan://pw@Host.Example:443?sni=x#NL"
-	vm := "vmess://" + b64(`{"add":"1.2.3.4","port":"443","ps":"VM"}`)
-	want := []subConfig{{"146.75.57.238", "DE 1"}, {"Host.Example", "NL"}, {"1.2.3.4", "VM"}}
+	a := "vless://id@151.101.36.222:443?security=tls&sni=video.example&type=xhttp&host=Gor5.global.ssl.fastly.net&path=%2F#DE%201"
+	b := "trojan://pw@Host.Example:443?sni=x#NL" // no host parameter: the address is used
+	vm := "vmess://" + b64(`{"add":"1.2.3.4","host":"cdn.example","port":"443","ps":"VM"}`)
+	want := []subConfig{{"Gor5.global.ssl.fastly.net", "DE 1"}, {"Host.Example", "NL"}, {"cdn.example", "VM"}}
 	for name, body := range map[string]string{
 		"plain":       a + "\n" + b + "\r\n" + vm,
 		"one block":   b64(a + "\n" + b + "\n" + vm),
@@ -44,7 +44,7 @@ func TestSubWindowCountsRollsOverAndSwitches(t *testing.T) {
 		t.Fatal(err)
 	}
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	w := newSubWatch(envPath, "https://p.example/sub/aaaaaaaaaa", t0)
+	w := newSubWatch(envPath, 1, "https://p.example/sub/aaaaaaaaaa", t0)
 
 	w.add(t0.Add(5*time.Second), []subConfig{{"h1", "A"}, {"h1", "B"}, {"h2", "C"}}, nil)
 	w.add(t0.Add(10*time.Second), []subConfig{{"H1", "A"}}, nil) // fewer configs, same host
@@ -76,7 +76,7 @@ func TestSubWindowCountsRollsOverAndSwitches(t *testing.T) {
 	if v, _ := syncer.ReadEnvFile(envPath); v[keySubURL] != "https://q.example/sub/bbbbbbbbbb" || v["PG_URL"] != "x" {
 		t.Fatalf("env not saved: %v", v)
 	}
-	if again := newSubWatch(envPath, "", t0); len(again.history) != 2 {
+	if again := newSubWatch(envPath, 1, "", t0); len(again.history) != 2 {
 		t.Fatalf("history not persisted: %d", len(again.history))
 	}
 }
@@ -85,10 +85,12 @@ func TestSubFormRefusesCrossSitePost(t *testing.T) {
 	envPath := filepath.Join(t.TempDir(), ".env")
 	_ = os.WriteFile(envPath, nil, 0o600)
 	m := newMonitor("p")
-	m.sub = newSubWatch(envPath, "", time.Now())
+	for i := range subKeys {
+		m.subs = append(m.subs, newSubWatch(envPath, i+1, "", time.Now()))
+	}
 	h := m.handler("admin", "secret1")
-	post := func(origin string) int {
-		req := httptest.NewRequest("POST", "https://panel.example:2083/sub", strings.NewReader(url.Values{"url": {"https://s.example/sub/x"}}.Encode()))
+	post := func(origin string, form url.Values) int {
+		req := httptest.NewRequest("POST", "https://panel.example:2083/sub", strings.NewReader(form.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req.Header.Set("Origin", origin)
 		req.SetBasicAuth("admin", "secret1")
@@ -96,11 +98,23 @@ func TestSubFormRefusesCrossSitePost(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		return rec.Code
 	}
-	if code := post("https://evil.example"); code != http.StatusForbidden {
+	first := url.Values{"url1": {"https://s.example/sub/x"}}
+	if code := post("https://evil.example", first); code != http.StatusForbidden {
 		t.Fatalf("cross-site: %d", code)
 	}
-	if code := post("https://panel.example:2083"); code != http.StatusSeeOther || m.sub.snapshot(time.Now()).URL != "https://s.example/sub/x" {
+	if code := post("https://panel.example:2083", first); code != http.StatusSeeOther || m.subs[0].snapshot(time.Now()).URL != "https://s.example/sub/x" {
 		t.Fatalf("same-site: %d", code)
+	}
+	m.subs[0].add(time.Now(), []subConfig{{"h1", ""}}, nil)
+	both := url.Values{"url1": {"https://s.example/sub/x"}, "url3": {"https://t.example/sub/y"}}
+	if code := post("", both); code != http.StatusSeeOther {
+		t.Fatalf("second save: %d", code)
+	}
+	if s1 := m.subs[0].snapshot(time.Now()); s1.Cur.Fetches != 1 || len(s1.History) != 0 {
+		t.Fatalf("unchanged subscription 1 was reset: %+v", s1.Cur)
+	}
+	if v, _ := syncer.ReadEnvFile(envPath); v[keySubURL] != "https://s.example/sub/x" || v[keySubURL3] != "https://t.example/sub/y" || v[keySubURL2] != "" {
+		t.Fatalf("env: %v", v)
 	}
 	req := httptest.NewRequest("GET", "/", nil)
 	req.SetBasicAuth("admin", "secret1")

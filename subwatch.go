@@ -19,11 +19,13 @@ import (
 	"github.com/ali-ar1/pgsync/syncer"
 )
 
-// The subscription monitor fetches one subscription every subEvery and counts,
-// per subWindow, how often each config host appeared. Closed windows are kept
-// (newest last) in a JSON file next to the settings file.
+// Each subscription monitor fetches one subscription every subEvery and counts,
+// per subWindow, how often each config's host (the Host header, else the
+// address) appeared. Closed windows are kept (newest last) in a JSON file next
+// to the settings file. PasarGuard caches a rendered subscription for 15s, so
+// fetching faster only repeats the same random pick.
 const (
-	subEvery    = 5 * time.Second
+	subEvery    = 15 * time.Second
 	subWindow   = 15 * time.Minute
 	keepWindows = 200 // about two days
 	maxSubBody  = 5 << 20
@@ -50,8 +52,16 @@ type subWindowView struct {
 	Hosts       []hostStat
 }
 
+// subKeys are the settings keys of the subscription slots shown in the panel.
+var subKeys = []string{keySubURL, keySubURL2, keySubURL3}
+
+// envMu serialises read-modify-write of the settings file.
+var envMu sync.Mutex
+
 type subWatch struct {
 	mu       sync.Mutex
+	slot     int // 1-based
+	key      string
 	envPath  string
 	histPath string
 	url      string
@@ -61,8 +71,12 @@ type subWatch struct {
 	client   *http.Client
 }
 
-func newSubWatch(envPath, subURL string, now time.Time) *subWatch {
-	w := &subWatch{envPath: envPath, histPath: filepath.Join(filepath.Dir(envPath), "sub_history.json"),
+func newSubWatch(envPath string, slot int, subURL string, now time.Time) *subWatch {
+	hist := "sub_history.json"
+	if slot > 1 {
+		hist = fmt.Sprintf("sub_history_%d.json", slot)
+	}
+	w := &subWatch{slot: slot, key: subKeys[slot-1], envPath: envPath, histPath: filepath.Join(filepath.Dir(envPath), hist),
 		url: subURL, client: &http.Client{Timeout: 10 * time.Second}}
 	if data, err := os.ReadFile(w.histPath); err == nil {
 		_ = json.Unmarshal(data, &w.history)
@@ -175,12 +189,14 @@ func (w *subWatch) setURL(raw string, now time.Time) error {
 			return errors.New("subscription must be an http(s) address")
 		}
 	}
+	envMu.Lock()
 	v, err := syncer.ReadEnvFile(w.envPath)
-	if err != nil {
-		return err
+	if err == nil {
+		v[w.key] = raw
+		err = os.WriteFile(w.envPath, []byte(syncer.FormatEnv(v, envOrder)), 0o600)
 	}
-	v[keySubURL] = raw
-	if err := os.WriteFile(w.envPath, []byte(syncer.FormatEnv(v, envOrder)), 0o600); err != nil {
+	envMu.Unlock()
+	if err != nil {
 		return err
 	}
 	w.mu.Lock()
@@ -194,6 +210,7 @@ func (w *subWatch) setURL(raw string, now time.Time) error {
 }
 
 type subSnapshot struct {
+	Slot    int
 	URL     string
 	On      bool
 	Cur     subWindowView
@@ -204,7 +221,7 @@ type subSnapshot struct {
 func (w *subWatch) snapshot(now time.Time) subSnapshot {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	s := subSnapshot{URL: w.url, On: w.url != "", Cur: w.view(),
+	s := subSnapshot{Slot: w.slot, URL: w.url, On: w.url != "", Cur: w.view(),
 		EndsIn: (subWindow - now.Sub(w.cur.Start)).Round(time.Second).String()}
 	for i := len(w.history) - 1; i >= 0; i-- {
 		s.History = append(s.History, w.history[i])
@@ -254,10 +271,10 @@ func (w *subWatch) loop(ctx context.Context, logf func(string, ...any)) {
 			w.add(time.Now(), configs, err)
 			switch {
 			case err != nil && err.Error() != lastErr:
-				logf("subscription fetch failed: %v", err)
+				logf("subscription %d fetch failed: %v", w.slot, err)
 				lastErr = err.Error()
 			case err == nil && lastErr != "":
-				logf("subscription fetch ok again (%d configs)", len(configs))
+				logf("subscription %d fetch ok again (%d configs)", w.slot, len(configs))
 				lastErr = ""
 			}
 		}
@@ -315,17 +332,18 @@ func parseLink(link string) (subConfig, bool) {
 			return subConfig{}, false
 		}
 		var vm struct {
-			Add string `json:"add"`
-			Ps  string `json:"ps"`
+			Add  string `json:"add"`
+			Host string `json:"host"`
+			Ps   string `json:"ps"`
 		}
 		if json.Unmarshal([]byte(decoded), &vm) != nil || vm.Add == "" {
 			return subConfig{}, false
 		}
-		return subConfig{Host: vm.Add, Name: vm.Ps}, true
+		return subConfig{Host: firstNonEmpty(vm.Host, vm.Add), Name: vm.Ps}, true
 	}
 	u, err := url.Parse(link)
 	if err != nil || u.Hostname() == "" {
 		return subConfig{}, false
 	}
-	return subConfig{Host: u.Hostname(), Name: u.Fragment}, true
+	return subConfig{Host: firstNonEmpty(u.Query().Get("host"), u.Hostname()), Name: u.Fragment}, true
 }
