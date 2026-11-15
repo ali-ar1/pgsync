@@ -206,9 +206,9 @@ func TestSubFormRefusesCrossSitePost(t *testing.T) {
 
 func TestOldFormatHistoryIsDropped(t *testing.T) {
 	envPath := newTestEnv(t)
-	old := `[{"Start":"2026-01-01T00:00:00Z","Configs":[{"Name":"x","Count":3}]},{"Start":"2026-01-01T00:15:00Z","Configs":[{"Index":1,"Count":2}]}]`
+	old := `[{"Start":"2026-01-01T00:00:00Z","Configs":[{"Name":"x","Count":3}]},{"Start":"2026-01-01T00:15:00Z","Configs":[{"Index":1,"Count":2,"Hosts":[{"Host":"a","Count":1},{"Host":"b","Count":1}]}]}]`
 	_ = os.WriteFile(filepath.Join(filepath.Dir(envPath), "sub_windows.json"), []byte(old), 0o600)
-	if w := newSubWatch(envPath, [subSlots]string{}, time.Now()); len(w.history) != 1 || w.history[0].Configs[0].Index != 1 {
+	if w := newSubWatch(envPath, [subSlots]string{}, time.Now()); len(w.history) != 1 || w.history[0].Configs[0].Index != 1 || w.history[0].Configs[0].Copy != "a,b" {
 		t.Fatalf("history = %+v", w.history)
 	}
 }

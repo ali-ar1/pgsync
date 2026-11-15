@@ -112,6 +112,18 @@ func newSubWatch(envPath string, urls [subSlots]string, now time.Time) *subWatch
 	w.history = slices.DeleteFunc(w.history, func(v subWindowView) bool {
 		return len(v.Configs) > 0 && v.Configs[0].Index == 0
 	})
+	// Windows saved before the copy button carry no copy list: use the listed hosts.
+	for _, v := range w.history {
+		for i := range v.Configs {
+			if c := &v.Configs[i]; c.Copy == "" {
+				names := make([]string, len(c.Hosts))
+				for j, h := range c.Hosts {
+					names[j] = h.Host
+				}
+				c.Copy = strings.Join(names, ",")
+			}
+		}
+	}
 	w.startWindow(now)
 	return w
 }
