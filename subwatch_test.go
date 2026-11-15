@@ -73,7 +73,7 @@ func TestSubWindowMergesByPositionRollsOverAndSwitches(t *testing.T) {
 	if got := names(s.Cur.Configs); got != "1:info,2:299 GB left|user X,3:DE" {
 		t.Fatalf("rows = %s", got)
 	}
-	if c := s.Cur.Configs[1]; c.Count != 4 || c.Hosts[0] != (hostStat{"h1", 3}) || c.Hosts[1] != (hostStat{"h3", 1}) {
+	if c := s.Cur.Configs[1]; c.Count != 4 || c.Hosts[0] != (hostStat{"h1", 3}) || c.Hosts[1] != (hostStat{"h3", 1}) || c.Copy != "h1,h3" {
 		t.Fatalf("merged config 2: %+v", c)
 	}
 	s1, s3 := s.Cur.Sources[0], s.Cur.Sources[2]
@@ -87,7 +87,7 @@ func TestSubWindowMergesByPositionRollsOverAndSwitches(t *testing.T) {
 	for i := 0; i < showHosts+3; i++ {
 		w.add(t0.Add(50*time.Second), [subSlots]*fetchResult{res(subConfig{fmt.Sprintf("x%d", i), "many"})})
 	}
-	if c := w.snapshot(t0.Add(55 * time.Second)).Cur.Configs[0]; len(c.Hosts) != showHosts || c.More != 4 { // h0 plus x0..x10
+	if c := w.snapshot(t0.Add(55 * time.Second)).Cur.Configs[0]; len(c.Hosts) != showHosts || c.More != 4 || strings.Count(c.Copy, ",") != showHosts+3 { // h0 plus x0..x10; copy has all
 		t.Fatalf("host cap: %+v", c)
 	}
 
@@ -198,7 +198,7 @@ func TestSubFormRefusesCrossSitePost(t *testing.T) {
 		if rec.Code != 200 || !strings.Contains(body, "t.example") {
 			t.Fatalf("%s: %d\n%s", path, rec.Code, body)
 		}
-		if path == "/" && (!strings.Contains(body, "Germany") || !strings.Contains(body, ">OK<")) {
+		if path == "/" && (!strings.Contains(body, "Germany") || !strings.Contains(body, ">OK<") || !strings.Contains(body, `data-copy="h1,h2"`)) {
 			t.Fatalf("page lacks merged table or status:\n%s", body)
 		}
 	}

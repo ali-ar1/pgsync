@@ -307,7 +307,6 @@ var pageTemplate = template.Must(template.New("page").Funcs(template.FuncMap{
 }).Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="refresh" content="15">
 <title>pgsync</title>
 <style>
 body{font:14px system-ui,sans-serif;margin:0;background:#f5f6f8;color:#1d2330}
@@ -322,9 +321,10 @@ table{width:100%;border-collapse:collapse;background:#fff;border-radius:8px;over
 th,td{padding:6px 10px;text-align:left;border-bottom:1px solid #eee;font-variant-numeric:tabular-nums}
 th{background:#fafafa;font-weight:600}
 tr.err td{background:#fdecea}
+.copy{float:right;font-size:12px;cursor:pointer}
 .log{font-family:ui-monospace,monospace;font-size:12px;white-space:pre-wrap;word-break:break-all}
 </style></head><body>
-<header><b>pgsync</b> &nbsp;<small>Rebecca → {{.Panel}} · up {{.Uptime}} · refreshes every 15s</small></header>
+<header><b>pgsync</b> &nbsp;<small>Rebecca → {{.Panel}} · up {{.Uptime}} · updates every 15s</small></header>
 <main>
 {{with .Last}}
 <div class="cards">
@@ -377,12 +377,46 @@ tr.err td{background:#fdecea}
 <h2>Log (errors in red) <form method="post" action="/log/clear" style="display:inline"><button type="submit">Clear log</button></form></h2>
 <table>{{range .Logs}}<tr{{if isErr .Text}} class="err"{{end}}><td style="width:150px">{{clock .At}}</td><td class="log">{{.Text}}</td></tr>
 {{else}}<tr><td>empty</td></tr>{{end}}</table>
-</main></body></html>
+</main>
+<script>
+// Copy a config's hosts as "a,b,c" (no counts).
+document.addEventListener("click", async (e) => {
+  const btn = e.target.closest("button.copy");
+  if (!btn) return;
+  const text = btn.dataset.copy;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  }
+  btn.textContent = "Copied ✓";
+  setTimeout(() => { btn.textContent = "Copy"; }, 1500);
+});
+// Update the numbers every 15s in place instead of reloading the page, so the
+// scroll position and opened windows stay as they are.
+setInterval(async () => {
+  try {
+    const res = await fetch(location.pathname, {cache: "no-store"});
+    if (!res.ok) return;
+    const next = new DOMParser().parseFromString(await res.text(), "text/html");
+    const open = new Set([...document.querySelectorAll("details[open] > summary")].map((s) => s.textContent));
+    document.querySelector("header").replaceWith(next.querySelector("header"));
+    document.querySelector("main").replaceWith(next.querySelector("main"));
+    document.querySelectorAll("details > summary").forEach((s) => { if (open.has(s.textContent)) s.parentElement.open = true; });
+  } catch {}
+}, 15000);
+</script>
+</body></html>
 {{define "sources"}}<table style="margin-bottom:10px"><tr><th>#</th><th>Subscription</th><th>Status</th><th>Fetches OK</th><th>Failed</th><th>Configs now</th><th>Min–max</th></tr>
 {{range $i, $s := .Sources}}{{if or $s.Sub $s.Fetches $s.Failed}}<tr{{if $s.LastErr}} class="err"{{end}}><td>{{inc $i}}</td><td>{{$s.Sub}}</td><td>{{if $s.LastErr}}<span class="bad">{{$s.LastErr}}</span>{{else if $s.Fetches}}<span class="good">OK</span>{{else}}waiting{{end}}</td><td>{{$s.Fetches}}</td><td>{{$s.Failed}}</td><td>{{$s.LastConfigs}}</td><td>{{$s.MinConfigs}}–{{$s.MaxConfigs}}</td></tr>{{end}}{{end}}
 </table><p><small>{{len .Configs}} configs · {{.HostCount}} distinct hosts</small></p>{{end}}
 {{define "hosts"}}<table><tr><th>#</th><th>Config names</th><th>Total</th><th>Hosts (count)</th></tr>
-{{range .}}<tr><td>{{.Index}}</td><td>{{range .Names}}<div>{{.}}</div>{{end}}</td><td>{{.Count}}</td><td>{{range .Hosts}}<div>{{.Host}} <b>×{{.Count}}</b></div>{{end}}{{if .More}}<div><small>+{{.More}} more</small></div>{{end}}</td></tr>
+{{range .}}<tr><td>{{.Index}}</td><td>{{range .Names}}<div>{{.}}</div>{{end}}</td><td>{{.Count}}</td><td>{{if .Copy}}<button type="button" class="copy" data-copy="{{.Copy}}">Copy</button>{{end}}{{range .Hosts}}<div>{{.Host}} <b>×{{.Count}}</b></div>{{end}}{{if .More}}<div><small>+{{.More}} more</small></div>{{end}}</td></tr>
 {{else}}<tr><td colspan="4">nothing yet</td></tr>{{end}}</table>{{end}}`))
 
 var subFormTemplate = template.Must(template.New("sub").Funcs(template.FuncMap{"inc": func(i int) int { return i + 1 }}).Parse(`<!doctype html>

@@ -56,6 +56,7 @@ type configStat struct {
 	Count int
 	Hosts []hostStat // at most showHosts
 	More  int        // further hosts not listed
+	Copy  string     // every host, most used first, comma separated (copy button)
 }
 
 // subSource is one subscription's fetch results within a window.
@@ -158,6 +159,11 @@ func (w *subWatch) view() subWindowView {
 			}
 			return c.Hosts[i].Host < c.Hosts[j].Host
 		})
+		all := make([]string, len(c.Hosts))
+		for i, h := range c.Hosts {
+			all[i] = h.Host
+		}
+		c.Copy = strings.Join(all, ",")
 		if len(c.Hosts) > showHosts {
 			c.More = len(c.Hosts) - showHosts
 			c.Hosts = c.Hosts[:showHosts]
