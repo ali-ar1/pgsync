@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sort"
 	"strings"
+	"time"
 )
 
 const sqlChunk = 500
@@ -68,12 +70,36 @@ SELECT u.id,
 // AddUsage adds bytes to used_traffic in one transaction, the same atomic
 // "used_traffic = used_traffic + x" pattern Rebecca itself uses.
 func (r RebeccaDB) AddUsage(ctx context.Context, add map[int64]int64) (map[int64]int64, error) {
+	// Rebecca writes used_traffic at the same time, so InnoDB sometimes picks
+	// this transaction as a deadlock victim. It is then rolled back whole, so
+	// running it again cannot add usage twice.
+	for attempt := 1; ; attempt++ {
+		result, err := r.addUsageOnce(ctx, add)
+		if err == nil || attempt == 5 || !lockConflict(err) {
+			return result, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
+		}
+	}
+}
+
+// lockConflict reports a MySQL deadlock (1213) or lock wait timeout (1205).
+func lockConflict(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "Error 1213") || strings.Contains(msg, "Error 1205")
+}
+
+func (r RebeccaDB) addUsageOnce(ctx context.Context, add map[int64]int64) (map[int64]int64, error) {
 	ids := make([]int64, 0, len(add))
 	for id, value := range add {
 		if value > 0 {
 			ids = append(ids, id)
 		}
 	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] }) // same lock order every time
 	result := make(map[int64]int64, len(ids))
 	if len(ids) == 0 {
 		return result, nil
