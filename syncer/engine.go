@@ -176,6 +176,12 @@ func (e *Engine) RunOnce(ctx context.Context) (Stats, error) {
 
 	now := e.now()
 	seen := make(map[int64]bool, len(rbUsers))
+	claimed := make(map[int64]bool, len(rbUsers)) // panel IDs used by a Rebecca user this cycle
+	for _, rb := range rbUsers {
+		if st, ok := states[rb.ID]; ok && st.PanelID > 0 && byID[st.PanelID] != nil {
+			claimed[st.PanelID] = true
+		}
+	}
 	tasks := make([]*task, 0, len(rbUsers))
 
 	for _, rb := range rbUsers {
@@ -194,11 +200,20 @@ func (e *Engine) RunOnce(ctx context.Context) (Stats, error) {
 		if t.panel == nil {
 			// Adopt an existing PasarGuard user with the same UUID (state lost or
 			// user created earlier) instead of creating a duplicate.
-			for _, name := range PanelUsernames(rb.Username) {
-				if candidate := byName[strings.ToLower(name)]; candidate != nil && sameUUID(candidate.VlessID, rb.UUID) {
+			// A revoke in Rebecca changes the UUID, so a name match is also enough
+			// for the "a<name>a" fallback (only pgsync creates those) and for the
+			// panel name our state already recorded for this user.
+			for i, name := range PanelUsernames(rb.Username) {
+				candidate := byName[strings.ToLower(name)]
+				if candidate == nil || claimed[candidate.ID] {
+					continue
+				}
+				ours := i > 0 || (t.hasState && strings.EqualFold(t.st.PanelUsername, candidate.Username))
+				if ours || sameUUID(candidate.VlessID, rb.UUID) {
 					t.panel = candidate
 					t.adopted = true
 					t.hasState = true
+					claimed[candidate.ID] = true
 					t.st = State{RebeccaID: rb.ID, PanelID: candidate.ID, PanelUsername: candidate.Username,
 						PanelBaseline: candidate.UsedTraffic, RebeccaUsedAfter: rb.UsedTraffic}
 					break
@@ -246,7 +261,7 @@ func (e *Engine) RunOnce(ctx context.Context) (Stats, error) {
 
 	// Rebecca rows that disappeared: disable their PasarGuard user.
 	for id, st := range states {
-		if seen[id] || st.PanelID <= 0 {
+		if seen[id] || st.PanelID <= 0 || claimed[st.PanelID] {
 			continue
 		}
 		pg := byID[st.PanelID]

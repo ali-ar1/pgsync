@@ -508,3 +508,26 @@ func pad12(i int64) string {
 	s := itoa(i)
 	return strings.Repeat("0", 12-len(s)) + s
 }
+
+func TestRevokedUUIDAdoptsOwnFallbackUserAndSetsNewUUID(t *testing.T) {
+	e := newEnv(t, alice()) // alice now has uuidA after a revoke in Rebecca
+	e.panel.users[5] = &PanelUser{ID: 5, Username: "alice", Status: "active", VlessID: uuidB}
+	e.panel.users[6] = &PanelUser{ID: 6, Username: "aalicea", Status: "active", VlessID: uuidB}
+	stats := e.run(t)
+	if stats.Created != 0 || stats.Adopted != 1 || stats.Errors != 0 {
+		t.Fatalf("stats=%+v creates=%+v", stats, e.panel.creates)
+	}
+	if e.panel.users[6].VlessID != uuidA || e.panel.users[5].VlessID != uuidB {
+		t.Fatalf("fallback uuid=%s foreign uuid=%s", e.panel.users[6].VlessID, e.panel.users[5].VlessID)
+	}
+}
+
+func TestRevokedUUIDAdoptsPanelNameRecordedInState(t *testing.T) {
+	e := newEnv(t, alice())
+	e.panel.users[5] = &PanelUser{ID: 5, Username: "alice", Status: "active", VlessID: uuidB}
+	e.state.rows[1] = State{RebeccaID: 1, PanelID: 99, PanelUsername: "alice"} // panel id went stale
+	stats := e.run(t)
+	if stats.Created != 0 || stats.Adopted != 1 || e.panel.users[5].VlessID != uuidA {
+		t.Fatalf("stats=%+v uuid=%s", stats, e.panel.users[5].VlessID)
+	}
+}

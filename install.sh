@@ -70,10 +70,11 @@ echo
 echo "pgsync is running."
 echo "  Logs:            journalctl -u pgsync -f"
 echo "  Test (no change): $BIN -env $ENV_FILE dry-run"
-echo "  Change settings: bash install.sh setup"
+SETUP_CMD="bash <(curl -fsSL https://github.com/$REPO/releases/download/$TAG/install.sh) setup"
+echo "  Change settings: $SETUP_CMD"
 WEB_PORT="$(sed -n 's/^WEB_PORT="\(.*\)"$/\1/p' "$ENV_FILE")"
 if [ -n "$WEB_PORT" ]; then
     echo "  Web panel:       https://<your-domain>:$WEB_PORT/  (open this port in the firewall)"
 else
-    echo "  Web panel:       off — run 'bash install.sh setup' to turn it on"
+    echo "  Web panel:       off — to turn it on run: $SETUP_CMD"
 fi
