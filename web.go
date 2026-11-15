@@ -364,9 +364,9 @@ tr.err td{background:#fdecea}
 {{define "sources"}}<table style="margin-bottom:10px"><tr><th>#</th><th>Subscription</th><th>Status</th><th>Fetches OK</th><th>Failed</th><th>Configs now</th><th>Min–max</th></tr>
 {{range $i, $s := .Sources}}{{if or $s.Sub $s.Fetches $s.Failed}}<tr{{if $s.LastErr}} class="err"{{end}}><td>{{inc $i}}</td><td>{{$s.Sub}}</td><td>{{if $s.LastErr}}<span class="bad">{{$s.LastErr}}</span>{{else if $s.Fetches}}<span class="good">OK</span>{{else}}waiting{{end}}</td><td>{{$s.Fetches}}</td><td>{{$s.Failed}}</td><td>{{$s.LastConfigs}}</td><td>{{$s.MinConfigs}}–{{$s.MaxConfigs}}</td></tr>{{end}}{{end}}
 </table><p><small>{{len .Configs}} configs · {{.HostCount}} distinct hosts</small></p>{{end}}
-{{define "hosts"}}<table><tr><th>Config</th><th>Total</th><th>Hosts (count)</th></tr>
-{{range .}}<tr><td>{{if .Name}}{{.Name}}{{else}}(no name){{end}}</td><td>{{.Count}}</td><td>{{range .Hosts}}<div>{{.Host}} <b>×{{.Count}}</b></div>{{end}}{{if .More}}<div><small>+{{.More}} more</small></div>{{end}}</td></tr>
-{{else}}<tr><td colspan="3">nothing yet</td></tr>{{end}}</table>{{end}}`))
+{{define "hosts"}}<table><tr><th>#</th><th>Config names</th><th>Total</th><th>Hosts (count)</th></tr>
+{{range .}}<tr><td>{{.Index}}</td><td>{{range .Names}}<div>{{.}}</div>{{end}}</td><td>{{.Count}}</td><td>{{range .Hosts}}<div>{{.Host}} <b>×{{.Count}}</b></div>{{end}}{{if .More}}<div><small>+{{.More}} more</small></div>{{end}}</td></tr>
+{{else}}<tr><td colspan="4">nothing yet</td></tr>{{end}}</table>{{end}}`))
 
 var subFormTemplate = template.Must(template.New("sub").Funcs(template.FuncMap{"inc": func(i int) int { return i + 1 }}).Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">

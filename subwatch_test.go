@@ -40,14 +40,6 @@ func TestParseSubFormats(t *testing.T) {
 
 func res(configs ...subConfig) *fetchResult { return &fetchResult{configs: configs} }
 
-func names(cs []configStat) string {
-	var out []string
-	for _, c := range cs {
-		out = append(out, c.Name)
-	}
-	return strings.Join(out, ",")
-}
-
 func newTestEnv(t *testing.T) string {
 	envPath := filepath.Join(t.TempDir(), ".env")
 	if err := os.WriteFile(envPath, []byte("PG_URL=\"x\"\n"), 0o600); err != nil {
@@ -56,43 +48,52 @@ func newTestEnv(t *testing.T) string {
 	return envPath
 }
 
-func TestSubWindowMergesOrdersRollsOverAndSwitches(t *testing.T) {
+func names(cs []configStat) string {
+	var out []string
+	for _, c := range cs {
+		out = append(out, fmt.Sprintf("%d:%s", c.Index, strings.Join(c.Names, "|")))
+	}
+	return strings.Join(out, ",")
+}
+
+func TestSubWindowMergesByPositionRollsOverAndSwitches(t *testing.T) {
 	envPath := newTestEnv(t)
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	w := newSubWatch(envPath, [subSlots]string{"https://p.example/sub/aaaaaaaaaa", "", "https://r.example/sub/cccccccccc"}, t0)
 
-	// Subscription 1 lists B before A; subscription 3 adds C and also has A.
+	// Config 2 is named per user in each subscription; it is still one row.
 	w.add(t0.Add(15*time.Second), [subSlots]*fetchResult{
-		res(subConfig{"h1", "B"}, subConfig{"h1", "A"}, subConfig{"h2", "A"}), nil,
-		res(subConfig{"h3", "C"}, subConfig{"H1", "A"})})
-	w.add(t0.Add(30*time.Second), [subSlots]*fetchResult{{err: errors.New("timeout")}, nil, res(subConfig{"h3", "C"})})
-	s := w.snapshot(t0.Add(40 * time.Second))
-	if got := names(s.Cur.Configs); got != "B,A,C" {
-		t.Fatalf("order = %s, want subscription order B,A,C", got)
+		res(subConfig{"h0", "info"}, subConfig{"h1", "300 GB left"}, subConfig{"h2", "DE"}), nil,
+		res(subConfig{"h0", "info"}, subConfig{"H1", "user X"})})
+	w.add(t0.Add(30*time.Second), [subSlots]*fetchResult{
+		{err: errors.New("timeout")}, nil, res(subConfig{"h0", "info"}, subConfig{"h3", "user X"})})
+	w.add(t0.Add(45*time.Second), [subSlots]*fetchResult{
+		res(subConfig{"h0", "info"}, subConfig{"h1", "299 GB left"}, subConfig{"h2", "DE"})})
+	s := w.snapshot(t0.Add(50 * time.Second))
+	if got := names(s.Cur.Configs); got != "1:info,2:299 GB left|user X,3:DE" {
+		t.Fatalf("rows = %s", got)
 	}
-	if a := s.Cur.Configs[1]; a.Count != 3 || a.Hosts[0] != (hostStat{"h1", 2}) || a.Hosts[1] != (hostStat{"h2", 1}) {
-		t.Fatalf("merged A: %+v", a)
+	if c := s.Cur.Configs[1]; c.Count != 4 || c.Hosts[0] != (hostStat{"h1", 3}) || c.Hosts[1] != (hostStat{"h3", 1}) {
+		t.Fatalf("merged config 2: %+v", c)
 	}
 	s1, s3 := s.Cur.Sources[0], s.Cur.Sources[2]
-	if s1.Fetches != 1 || s1.Failed != 1 || s1.LastErr != "timeout" || s3.Fetches != 2 || s3.MinConfigs != 1 || s3.MaxConfigs != 2 || s.Cur.Sources[1].Sub != "" {
+	if s1.Fetches != 2 || s1.Failed != 1 || s1.LastErr != "" || s3.Fetches != 2 || s3.MinConfigs != 2 || s3.MaxConfigs != 2 || s.Cur.Sources[1].Sub != "" {
 		t.Fatalf("sources: %+v", s.Cur.Sources)
 	}
-	if s.Cur.HostCount != 3 {
+	if s.Cur.HostCount != 4 {
 		t.Fatalf("distinct hosts = %d", s.Cur.HostCount)
 	}
 
 	for i := 0; i < showHosts+3; i++ {
 		w.add(t0.Add(50*time.Second), [subSlots]*fetchResult{res(subConfig{fmt.Sprintf("x%d", i), "many"})})
 	}
-	for _, c := range w.snapshot(t0.Add(55 * time.Second)).Cur.Configs {
-		if c.Name == "many" && (len(c.Hosts) != showHosts || c.More != 3) {
-			t.Fatalf("host cap: %+v", c)
-		}
+	if c := w.snapshot(t0.Add(55 * time.Second)).Cur.Configs[0]; len(c.Hosts) != showHosts || c.More != 4 { // h0 plus x0..x10
+		t.Fatalf("host cap: %+v", c)
 	}
 
 	w.add(t0.Add(subWindow+time.Second), [subSlots]*fetchResult{res(subConfig{"h9", "Z"})}) // new window
 	s = w.snapshot(t0.Add(subWindow + 2*time.Second))
-	if s.Prev == nil || len(s.History) != 0 || len(s.Prev.Configs) != 4 || !s.Prev.End.Equal(t0.Add(subWindow)) || names(s.Cur.Configs) != "Z" {
+	if s.Prev == nil || len(s.History) != 0 || len(s.Prev.Configs) != 3 || !s.Prev.End.Equal(t0.Add(subWindow)) || names(s.Cur.Configs) != "1:Z" {
 		t.Fatalf("rollover: prev=%+v history=%d cur=%+v", s.Prev, len(s.History), s.Cur)
 	}
 

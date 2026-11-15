@@ -20,6 +20,8 @@ type fakeServer struct {
 	calls       []string
 	bodies      []map[string]any
 	users       int
+	rejectSort  bool // panel without the sort parameter (422)
+	sorted      int  // list requests that carried sort
 }
 
 func (f *fakeServer) handler(t *testing.T) http.Handler {
@@ -51,6 +53,13 @@ func (f *fakeServer) handler(t *testing.T) http.Handler {
 		}
 		switch {
 		case r.URL.Path == "/api/users":
+			if sort := r.URL.Query().Get("sort"); f.rejectSort && sort != "" {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				fmt.Fprint(w, `{"detail":"bad sort"}`)
+				return
+			} else if sort != "" {
+				f.sorted++
+			}
 			offset := r.URL.Query().Get("offset")
 			var users []string
 			start := 0
@@ -110,6 +119,21 @@ func TestListUsersPaginatesAndParses(t *testing.T) {
 	if u.ID != 4 || u.Username != "u3" || u.UsedTraffic != 3000 || u.DataLimit != 0 || u.Expire != 1900000000 ||
 		u.VlessID != "11111111-2222-3333-4444-555555555553" || !sameIDSet(u.GroupIDs, []int64{1, 2}) {
 		t.Fatalf("parsed %+v", u)
+	}
+}
+
+func TestListUsersSortsAndFallsBackOnOldPanels(t *testing.T) {
+	f := &fakeServer{users: 5}
+	c := newTestClient(t, f)
+	if users, err := c.ListUsers(context.Background()); err != nil || len(users) != 5 || f.sorted != 3 {
+		t.Fatalf("sorted list: n=%d sorted=%d err=%v", len(users), f.sorted, err)
+	}
+	old := &fakeServer{users: 5, rejectSort: true}
+	c = newTestClient(t, old)
+	for i := 0; i < 2; i++ {
+		if users, err := c.ListUsers(context.Background()); err != nil || len(users) != 5 {
+			t.Fatalf("fallback: n=%d err=%v", len(users), err)
+		}
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -20,8 +21,10 @@ import (
 )
 
 // The subscription monitor fetches up to subSlots subscriptions every subEvery
-// and counts, per subWindow, how often each config (by name) used each host
-// (the Host header, else the address). The subscriptions share one table.
+// and counts, per subWindow, how often each config used each host (the Host
+// header, else the address). A config is its position in the subscription:
+// config 1 of every subscription is one row, whatever each one names it
+// (names carry per-user text such as the remaining volume).
 // PasarGuard caches a rendered subscription for 15s, so fetching faster only
 // repeats the same random pick. Closed windows are kept in a JSON file.
 const (
@@ -46,9 +49,10 @@ type hostStat struct {
 	Count int
 }
 
-// configStat is one config (by name) and the hosts it used, most used first.
+// configStat is one config position and the hosts it used, most used first.
 type configStat struct {
-	Name  string
+	Index int      // 1-based position in the subscriptions
+	Names []string // latest name in each subscription, duplicates dropped
 	Count int
 	Hosts []hostStat // at most showHosts
 	More  int        // further hosts not listed
@@ -73,18 +77,17 @@ type subWindowView struct {
 	Configs    []configStat
 }
 
-// configAgg is the running count of one config; Slot/Index is where it was
-// last seen in the subscriptions, which orders the table like the links.
+// configAgg is the running count of one config position.
 type configAgg struct {
-	Slot, Index int
-	Hosts       map[string]*hostStat // lower(host) -> stat
+	Names [subSlots]string     // latest name per subscription
+	Hosts map[string]*hostStat // lower(host) -> stat
 }
 
 // subState is the running window, saved across restarts.
 type subState struct {
 	URLs    [subSlots]string
 	Cur     subWindowView
-	Configs map[string]*configAgg
+	Configs map[int]*configAgg // 0-based position
 }
 
 type subWatch struct {
@@ -93,7 +96,7 @@ type subWatch struct {
 	histPath string
 	urls     [subSlots]string
 	cur      subWindowView
-	configs  map[string]*configAgg
+	configs  map[int]*configAgg
 	history  []subWindowView // newest last
 	client   *http.Client
 }
@@ -126,19 +129,20 @@ func (w *subWatch) startWindow(now time.Time) {
 	for i, u := range w.urls {
 		w.cur.Sources[i].Sub = maskSub(u)
 	}
-	w.configs = map[string]*configAgg{}
+	w.configs = map[int]*configAgg{}
 }
 
 func (w *subWatch) view() subWindowView {
 	v := w.cur
-	type ordered struct {
-		configStat
-		slot, index int
-	}
-	list := make([]ordered, 0, len(w.configs))
+	v.Configs = make([]configStat, 0, len(w.configs))
 	distinct := map[string]bool{}
-	for name, agg := range w.configs {
-		c := configStat{Name: name}
+	for index, agg := range w.configs {
+		c := configStat{Index: index + 1}
+		for _, name := range agg.Names {
+			if name != "" && !slices.Contains(c.Names, name) {
+				c.Names = append(c.Names, name)
+			}
+		}
 		for key, h := range agg.Hosts {
 			distinct[key] = true
 			c.Count += h.Count
@@ -154,22 +158,9 @@ func (w *subWatch) view() subWindowView {
 			c.More = len(c.Hosts) - showHosts
 			c.Hosts = c.Hosts[:showHosts]
 		}
-		list = append(list, ordered{c, agg.Slot, agg.Index})
+		v.Configs = append(v.Configs, c)
 	}
-	sort.Slice(list, func(i, j int) bool {
-		a, b := list[i], list[j]
-		if a.slot != b.slot {
-			return a.slot < b.slot
-		}
-		if a.index != b.index {
-			return a.index < b.index
-		}
-		return a.Name < b.Name
-	})
-	v.Configs = make([]configStat, len(list))
-	for i := range list {
-		v.Configs[i] = list[i].configStat
-	}
+	sort.Slice(v.Configs, func(i, j int) bool { return v.Configs[i].Index < v.Configs[j].Index })
 	v.HostCount = len(distinct)
 	return v
 }
@@ -224,18 +215,13 @@ func (w *subWatch) add(now time.Time, results [subSlots]*fetchResult) {
 		src.Fetches++
 		src.LastConfigs = n
 		src.LastErr = ""
-		placed := map[string]bool{}
 		for index, c := range r.configs {
-			agg := w.configs[c.Name]
+			agg := w.configs[index]
 			if agg == nil {
-				agg = &configAgg{Slot: slot, Index: index, Hosts: map[string]*hostStat{}}
-				w.configs[c.Name] = agg
+				agg = &configAgg{Hosts: map[string]*hostStat{}}
+				w.configs[index] = agg
 			}
-			// Follow the current link order; an earlier subscription wins.
-			if !placed[c.Name] && slot <= agg.Slot {
-				agg.Slot, agg.Index = slot, index
-			}
-			placed[c.Name] = true
+			agg.Names[slot] = c.Name
 			key := strings.ToLower(c.Host)
 			h := agg.Hosts[key]
 			if h == nil {

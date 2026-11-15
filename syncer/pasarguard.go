@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,6 +27,7 @@ type PanelClient struct {
 	mu           sync.Mutex
 	token        string
 	legacyRoutes atomic.Bool // panel only has username-based user routes
+	noSort       atomic.Bool // panel rejected the sort parameter
 }
 
 // APIError is a non-2xx answer from PasarGuard.
@@ -239,17 +241,37 @@ func (c *PanelClient) ListUsers(ctx context.Context) ([]PanelUser, error) {
 		pageSize = 500
 	}
 	var all []PanelUser
+	seen := map[int64]bool{}
 	for offset := 0; ; offset += pageSize {
 		var page struct {
 			Users []panelUserJSON `json:"users"`
 			Total int             `json:"total"`
 		}
+		// Without a sort PasarGuard pages in no fixed order, so pages overlap
+		// and some users are never listed (their create then fails with 409).
+		// created_at ascending (id breaks ties) keeps new users on the last page.
 		path := fmt.Sprintf("/api/users?offset=%d&limit=%d", offset, pageSize)
-		if err := c.do(ctx, http.MethodGet, path, nil, &page); err != nil {
+		sorted := !c.noSort.Load()
+		query := path
+		if sorted {
+			query += "&sort=created_at"
+		}
+		err := c.do(ctx, http.MethodGet, query, nil, &page)
+		var apiErr *APIError
+		if err != nil && sorted && offset == 0 && errors.As(err, &apiErr) &&
+			(apiErr.Status == http.StatusBadRequest || apiErr.Status == http.StatusUnprocessableEntity) {
+			c.noSort.Store(true) // older panel: list unsorted as before
+			err = c.do(ctx, http.MethodGet, path, nil, &page)
+		}
+		if err != nil {
 			return nil, err
 		}
 		for _, u := range page.Users {
-			all = append(all, u.toPanelUser())
+			pu := u.toPanelUser()
+			if !seen[pu.ID] {
+				seen[pu.ID] = true
+				all = append(all, pu)
+			}
 		}
 		if len(page.Users) < pageSize || (page.Total > 0 && offset+pageSize >= page.Total) {
 			return all, nil
