@@ -33,7 +33,7 @@ const (
 	subWindow   = 15 * time.Minute
 	keepWindows = 200 // about two days
 	maxSubBody  = 5 << 20
-	showHosts   = 8 // hosts listed per config in the panel
+	showHosts   = 15 // hosts listed per config in the panel
 )
 
 // subKeys are the settings keys of the subscription slots.
