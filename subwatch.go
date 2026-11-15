@@ -20,16 +20,16 @@ import (
 	"github.com/ali-ar1/pgsync/syncer"
 )
 
-// The subscription monitor fetches up to subSlots subscriptions every subEvery
-// and counts, per subWindow, how often each config used each host (the Host
+// The subscription monitor fetches up to subSlots subscriptions (each on its
+// own interval, see subInterval) and counts, per subWindow, how often each config used each host (the Host
 // header, else the address). A config is its position in the subscription:
 // config 1 of every subscription is one row, whatever each one names it
 // (names carry per-user text such as the remaining volume).
-// PasarGuard caches a rendered subscription for 15s, so fetching faster only
-// repeats the same random pick. Closed windows are kept in a JSON file.
+// Closed windows are kept in a JSON file.
 const (
 	subSlots    = 3
-	subEvery    = 15 * time.Second
+	subEvery    = 50 * time.Second // subscription 1; each next one subStep later
+	subStep     = 10 * time.Second
 	subWindow   = 15 * time.Minute
 	keepWindows = 200 // about two days
 	maxSubBody  = 5 << 20
@@ -381,43 +381,49 @@ func (w *subWatch) fetch(ctx context.Context, subURL string) ([]subConfig, error
 	return configs, nil
 }
 
-// loop fetches every subscription every subEvery until ctx ends. Errors are
-// logged only when they start or stop, not on every fetch.
+// loop fetches each subscription on its own interval until ctx ends.
 func (w *subWatch) loop(ctx context.Context, logf func(string, ...any)) {
-	ticker := time.NewTicker(subEvery)
+	var wg sync.WaitGroup
+	for slot := 0; slot < subSlots; slot++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.loopSlot(ctx, slot, logf)
+		}()
+	}
+	wg.Wait()
+}
+
+// subInterval is how often a slot is fetched: 50s, 60s, 70s, so the three
+// subscriptions are not fetched at the same moment.
+func subInterval(slot int) time.Duration { return subEvery + time.Duration(slot)*subStep }
+
+// loopSlot fetches one subscription. Errors are logged only when they start
+// or stop, not on every fetch.
+func (w *subWatch) loopSlot(ctx context.Context, slot int, logf func(string, ...any)) {
+	ticker := time.NewTicker(subInterval(slot))
 	defer ticker.Stop()
-	var lastErr [subSlots]string
+	lastErr := ""
 	for {
 		w.mu.Lock()
-		urls := w.urls
+		u := w.urls[slot]
 		w.mu.Unlock()
-		var results [subSlots]*fetchResult
-		var wg sync.WaitGroup
-		for i, u := range urls {
-			if u == "" {
-				continue
+		if u != "" {
+			r := &fetchResult{}
+			r.configs, r.err = w.fetch(ctx, u)
+			if ctx.Err() != nil {
+				return
 			}
-			results[i] = &fetchResult{}
-			wg.Add(1)
-			go func(r *fetchResult, u string) {
-				defer wg.Done()
-				r.configs, r.err = w.fetch(ctx, u)
-			}(results[i], u)
-		}
-		wg.Wait()
-		if ctx.Err() != nil {
-			return
-		}
-		w.add(time.Now(), results)
-		for i, r := range results {
+			var results [subSlots]*fetchResult
+			results[slot] = r
+			w.add(time.Now(), results)
 			switch {
-			case r == nil:
-			case r.err != nil && r.err.Error() != lastErr[i]:
-				logf("subscription %d fetch failed: %v", i+1, r.err)
-				lastErr[i] = r.err.Error()
-			case r.err == nil && lastErr[i] != "":
-				logf("subscription %d fetch ok again (%d configs)", i+1, len(r.configs))
-				lastErr[i] = ""
+			case r.err != nil && r.err.Error() != lastErr:
+				logf("subscription %d fetch failed: %v", slot+1, r.err)
+				lastErr = r.err.Error()
+			case r.err == nil && lastErr != "":
+				logf("subscription %d fetch ok again (%d configs)", slot+1, len(r.configs))
+				lastErr = ""
 			}
 		}
 		select {

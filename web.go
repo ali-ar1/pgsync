@@ -425,7 +425,7 @@ var subFormTemplate = template.Must(template.New("sub").Funcs(template.FuncMap{"
 <style>body{font:14px system-ui,sans-serif;max-width:700px;margin:40px auto;padding:0 20px}input{width:100%;padding:8px;font:inherit;box-sizing:border-box}button{margin-top:10px;padding:8px 16px;font:inherit}</style>
 </head><body>
 <h2>Subscriptions to monitor</h2>
-<p>Each is fetched every 15 seconds; config hosts of all of them are counted together per 15-minute window. Changing any closes the current window (kept in history) and starts a new one. Leave a field empty to turn it off.</p>
+<p>Subscription 1 is fetched every 50 seconds, 2 every 60 and 3 every 70; config hosts of all of them are counted together per 15-minute window. Changing any closes the current window (kept in history) and starts a new one. Leave a field empty to turn it off.</p>
 <form method="post" action="/sub">
 {{with .Sub}}{{range $i, $u := .URLs}}<p><label for="url{{inc $i}}">Subscription {{inc $i}}</label>
 <input id="url{{inc $i}}" name="url{{inc $i}}" type="url" value="{{$u}}" placeholder="https://panel.example/sub/..."></p>
