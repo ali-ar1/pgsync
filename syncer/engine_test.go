@@ -20,6 +20,7 @@ type fakePanel struct {
 	nextID    int64
 	groups    []int64
 	rejectRaw map[string]bool // usernames PasarGuard refuses (422)
+	hidden    map[int64]bool  // users ListUsers misses (unstable paging)
 	creates   []UserInput
 	modifies  []UserInput
 	resets    []int64
@@ -34,6 +35,9 @@ func (p *fakePanel) ListUsers(context.Context) ([]PanelUser, error) {
 	defer p.mu.Unlock()
 	out := make([]PanelUser, 0, len(p.users))
 	for _, u := range p.users {
+		if p.hidden[u.ID] {
+			continue
+		}
 		cp := *u
 		cp.GroupIDs = append([]int64(nil), u.GroupIDs...)
 		out = append(out, cp)
@@ -42,6 +46,17 @@ func (p *fakePanel) ListUsers(context.Context) ([]PanelUser, error) {
 }
 
 func (p *fakePanel) GroupIDs(context.Context) ([]int64, error) { return p.groups, nil }
+
+func (p *fakePanel) GetUser(_ context.Context, username string) (PanelUser, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, u := range p.users {
+		if strings.EqualFold(u.Username, username) {
+			return *u, nil
+		}
+	}
+	return PanelUser{}, &APIError{Status: http.StatusNotFound, Body: `{"detail":"User not found"}`}
+}
 
 func (p *fakePanel) CreateUser(_ context.Context, in UserInput) (PanelUser, error) {
 	p.mu.Lock()
@@ -529,5 +544,29 @@ func TestRevokedUUIDAdoptsPanelNameRecordedInState(t *testing.T) {
 	stats := e.run(t)
 	if stats.Created != 0 || stats.Adopted != 1 || e.panel.users[5].VlessID != uuidA {
 		t.Fatalf("stats=%+v uuid=%s", stats, e.panel.users[5].VlessID)
+	}
+}
+
+func TestConflictAdoptsOwnUserMissingFromList(t *testing.T) {
+	e := newEnv(t, alice())
+	e.panel.hidden = map[int64]bool{5: true, 6: true}
+	e.panel.users[5] = &PanelUser{ID: 5, Username: "alice", Status: "active", VlessID: uuidB}   // someone else
+	e.panel.users[6] = &PanelUser{ID: 6, Username: "aalicea", Status: "active", VlessID: uuidB} // ours, old UUID
+	stats := e.run(t)
+	if stats.Errors != 0 || stats.Adopted != 1 || stats.Created != 0 {
+		t.Fatalf("stats=%+v", stats)
+	}
+	if e.panel.users[6].VlessID != uuidA || e.panel.users[5].VlessID != uuidB || e.state.rows[1].PanelID != 6 {
+		t.Fatalf("ours=%s foreign=%s state=%+v", e.panel.users[6].VlessID, e.panel.users[5].VlessID, e.state.rows[1])
+	}
+}
+
+func TestConflictAdoptsSameUUIDUserMissingFromList(t *testing.T) {
+	e := newEnv(t, alice())
+	e.panel.hidden = map[int64]bool{5: true}
+	e.panel.users[5] = &PanelUser{ID: 5, Username: "alice", Status: "active", UsedTraffic: 7 * gb, VlessID: uuidA}
+	stats := e.run(t)
+	if stats.Errors != 0 || stats.Adopted != 1 || e.state.rows[1].PanelID != 5 || e.state.rows[1].PanelBaseline != 7*gb {
+		t.Fatalf("stats=%+v state=%+v", stats, e.state.rows[1])
 	}
 }

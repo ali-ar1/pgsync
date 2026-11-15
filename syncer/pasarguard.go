@@ -364,6 +364,15 @@ func (c *PanelClient) CreateUser(ctx context.Context, in UserInput) (PanelUser, 
 	return user, nil
 }
 
+// GetUser reads one user by username.
+func (c *PanelClient) GetUser(ctx context.Context, username string) (PanelUser, error) {
+	var out panelUserJSON
+	if err := c.do(ctx, http.MethodGet, "/api/user/"+url.PathEscape(username), nil, &out); err != nil {
+		return PanelUser{}, err
+	}
+	return out.toPanelUser(), nil
+}
+
 // routeMissing tells "this panel has no such route" apart from "user not found".
 func routeMissing(err error) bool {
 	apiErr, ok := err.(*APIError)

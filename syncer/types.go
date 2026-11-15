@@ -67,6 +67,7 @@ type State struct {
 // Panel is the PasarGuard API surface the engine needs.
 type Panel interface {
 	ListUsers(ctx context.Context) ([]PanelUser, error)
+	GetUser(ctx context.Context, username string) (PanelUser, error)
 	GroupIDs(ctx context.Context) ([]int64, error)
 	CreateUser(ctx context.Context, in UserInput) (PanelUser, error)
 	ModifyUser(ctx context.Context, user PanelUser, in UserInput) error

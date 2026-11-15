@@ -107,6 +107,10 @@ func newSubWatch(envPath string, urls [subSlots]string, now time.Time) *subWatch
 	if data, err := os.ReadFile(w.histPath); err == nil {
 		_ = json.Unmarshal(data, &w.history)
 	}
+	// Windows saved before configs were grouped by position have no index.
+	w.history = slices.DeleteFunc(w.history, func(v subWindowView) bool {
+		return len(v.Configs) > 0 && v.Configs[0].Index == 0
+	})
 	w.startWindow(now)
 	return w
 }

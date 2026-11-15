@@ -399,6 +399,11 @@ func (e *Engine) execute(ctx context.Context, tasks []*task) {
 	wg.Wait()
 }
 
+func conflict(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.Status == http.StatusConflict
+}
+
 func retryableName(err error) bool {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) {
@@ -424,10 +429,20 @@ func (e *Engine) runTask(ctx context.Context, t *task) {
 	}
 	if t.create {
 		var lastErr error
-		for _, name := range PanelUsernames(t.rb.Username) {
+		var adopted *PanelUser
+		for i, name := range PanelUsernames(t.rb.Username) {
 			in := t.desired
 			in.Username = name
 			created, err := e.Panel.CreateUser(ctx, in)
+			if err != nil && conflict(err) {
+				// The user exists but the list missed it: adopt it if it is ours
+				// (same UUID, or the "a<name>a" fallback only pgsync creates).
+				if existing, getErr := e.Panel.GetUser(ctx, name); getErr == nil &&
+					existing.ID > 0 && (i > 0 || sameUUID(existing.VlessID, t.rb.UUID)) {
+					adopted = &existing
+					break
+				}
+			}
 			if err == nil {
 				t.panel = &created
 				t.created = true
@@ -442,6 +457,16 @@ func (e *Engine) runTask(ctx context.Context, t *task) {
 				break
 			}
 		}
+		if adopted != nil {
+			t.panel = adopted
+			t.adopted = true
+			t.hasState = true
+			t.st = State{RebeccaID: t.rb.ID, PanelID: adopted.ID, PanelUsername: adopted.Username,
+				PanelBaseline: adopted.UsedTraffic, RebeccaUsedAfter: t.rb.UsedTraffic}
+			t.modify = needsModify(*adopted, t.desired)
+			e.logf("%q already existed in PasarGuard as %q; adopted it", t.rb.Username, adopted.Username)
+			lastErr = nil
+		}
 		if lastErr != nil {
 			t.failed = true
 			e.mu.Lock()
@@ -453,8 +478,10 @@ func (e *Engine) runTask(ctx context.Context, t *task) {
 			e.logf("create %q failed (retry in %s): %v", t.rb.Username, createRetryAfter, lastErr)
 			return
 		}
-		// Created users start active; mirror a disabled Rebecca status right away.
-		t.modify = t.desired.Status == "disabled"
+		if t.created {
+			// Created users start active; mirror a disabled Rebecca status right away.
+			t.modify = t.desired.Status == "disabled"
+		}
 	}
 	if t.reset && t.panel != nil {
 		if err := e.Panel.ResetUsage(ctx, *t.panel); err != nil {
