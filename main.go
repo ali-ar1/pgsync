@@ -433,11 +433,20 @@ func run(ctx context.Context, envPath string, mode string) error {
 
 	mon := newMonitor(v[keyPanelURL])
 	if mode == "run" {
+		var urls [subSlots]string
 		for i, key := range subKeys {
-			w := newSubWatch(envPath, i+1, v[key], time.Now())
-			mon.subs = append(mon.subs, w)
-			go w.loop(ctx, mon.logf)
+			urls[i] = v[key]
 		}
+		mon.sub = newSubWatch(envPath, urls, time.Now())
+		statePath := filepath.Join(filepath.Dir(envPath), "panel_state.json")
+		mon.load(statePath, time.Now())
+		defer func() {
+			if err := mon.save(statePath); err != nil {
+				log.Printf("save panel state: %v", err)
+			}
+		}()
+		go mon.keepSaved(ctx, statePath)
+		go mon.sub.loop(ctx, mon.logf)
 		if v[keyWebPort] != "" {
 			go mon.serveWeb(ctx, v)
 		}

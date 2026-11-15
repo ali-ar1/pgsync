@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -17,17 +18,28 @@ import (
 	"github.com/ali-ar1/pgsync/syncer"
 )
 
-// monitor keeps what the web panel shows; everything lives in memory and
-// starts empty after a restart.
+// monitor keeps what the web panel shows. It is saved to a file every minute
+// and on shutdown, so an update or restart does not empty the panel.
 type monitor struct {
 	mu      sync.Mutex
-	started time.Time
+	started time.Time // this process
+	since   time.Time // first start; totals count from here
 	panel   string
 	cycles  []cycleRecord // newest last
 	logs    []logLine     // newest last
 	total   syncer.Stats  // sums since start
 	ok, bad int
-	subs    []*subWatch // empty outside "run"
+	sub     *subWatch // nil outside "run"
+}
+
+// panelState is what save writes and load reads back.
+type panelState struct {
+	Since   time.Time
+	Cycles  []cycleRecord
+	Logs    []logLine
+	Total   syncer.Stats
+	OK, Bad int
+	Sub     json.RawMessage `json:",omitempty"`
 }
 
 type cycleRecord struct {
@@ -47,7 +59,68 @@ const (
 )
 
 func newMonitor(panelURL string) *monitor {
-	return &monitor{started: time.Now(), panel: panelURL}
+	now := time.Now()
+	return &monitor{started: now, since: now, panel: panelURL}
+}
+
+func (m *monitor) save(path string) error {
+	m.mu.Lock()
+	st := panelState{Since: m.since, Cycles: append([]cycleRecord(nil), m.cycles...),
+		Logs: append([]logLine(nil), m.logs...), Total: m.total, OK: m.ok, Bad: m.bad}
+	m.mu.Unlock()
+	if m.sub != nil {
+		sub, err := m.sub.stateJSON()
+		if err != nil {
+			return err
+		}
+		st.Sub = sub
+	}
+	data, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data)
+}
+
+// load restores a saved state; a missing or unreadable file starts empty.
+func (m *monitor) load(path string, now time.Time) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var st panelState
+	if err := json.Unmarshal(data, &st); err != nil {
+		log.Printf("panel state %s unreadable, starting empty: %v", path, err)
+		return
+	}
+	m.mu.Lock()
+	if !st.Since.IsZero() {
+		m.since = st.Since
+	}
+	m.cycles, m.logs, m.total, m.ok, m.bad = st.Cycles, st.Logs, st.Total, st.OK, st.Bad
+	m.mu.Unlock()
+	if m.sub != nil && len(st.Sub) > 0 {
+		var sub subState
+		if json.Unmarshal(st.Sub, &sub) == nil {
+			m.sub.restore(sub, now)
+		}
+	}
+}
+
+// keepSaved saves the state every minute until ctx ends.
+func (m *monitor) keepSaved(ctx context.Context, path string) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := m.save(path); err != nil {
+				log.Printf("save panel state: %v", err)
+			}
+		}
+	}
 }
 
 // logf logs to the journal and keeps the line for the panel.
@@ -96,13 +169,13 @@ type snapshot struct {
 	Cycles  []cycleRecord // newest first
 	Logs    []logLine     // newest first
 	Now     time.Time
-	Subs    []subSnapshot
+	Sub     *subSnapshot
 }
 
 func (m *monitor) snapshot() snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := snapshot{Started: m.started, Uptime: time.Since(m.started).Round(time.Second).String(),
+	s := snapshot{Started: m.since, Uptime: time.Since(m.started).Round(time.Second).String(),
 		Panel: m.panel, OK: m.ok, Bad: m.bad, Total: m.total, Now: time.Now()}
 	for i := len(m.cycles) - 1; i >= 0; i-- {
 		s.Cycles = append(s.Cycles, m.cycles[i])
@@ -114,8 +187,9 @@ func (m *monitor) snapshot() snapshot {
 		last := s.Cycles[0]
 		s.Last = &last
 	}
-	for _, w := range m.subs {
-		s.Subs = append(s.Subs, w.snapshot(s.Now))
+	if m.sub != nil {
+		sub := m.sub.snapshot(s.Now)
+		s.Sub = &sub
 	}
 	return s
 }
@@ -156,20 +230,21 @@ func (m *monitor) handler(user, pass string) http.Handler {
 			http.Error(w, "cross-site request refused", http.StatusForbidden)
 			return
 		}
-		if len(m.subs) == 0 {
+		if m.sub == nil {
 			http.Error(w, "subscription monitor is not running", http.StatusServiceUnavailable)
 			return
 		}
-		for _, sw := range m.subs {
-			raw := strings.TrimSpace(r.PostFormValue(fmt.Sprintf("url%d", sw.slot)))
-			if sw.snapshot(time.Now()).URL == raw {
-				continue
-			}
-			if err := sw.setURL(raw, time.Now()); err != nil {
-				http.Error(w, fmt.Sprintf("subscription %d: %v", sw.slot, err), http.StatusBadRequest)
-				return
-			}
-			m.logf("subscription %d changed to %q", sw.slot, maskSub(raw))
+		var urls [subSlots]string
+		for i := range urls {
+			urls[i] = r.PostFormValue(fmt.Sprintf("url%d", i+1))
+		}
+		changed, err := m.sub.setURLs(urls, time.Now())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if changed {
+			m.logf("subscriptions changed: %q %q %q", maskSub(urls[0]), maskSub(urls[1]), maskSub(urls[2]))
 		}
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
@@ -211,6 +286,7 @@ var pageTemplate = template.Must(template.New("page").Funcs(template.FuncMap{
 	"ago":   func(now, t time.Time) string { return now.Sub(t).Round(time.Second).String() + " ago" },
 	"ms":    func(d time.Duration) string { return d.Round(time.Millisecond).String() },
 	"clock": func(t time.Time) string { return t.Format("2006-01-02 15:04:05") },
+	"inc":   func(i int) int { return i + 1 },
 }).Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -257,27 +333,23 @@ tr.err td{background:#fdecea}
  <div class="card">Usage added<b>{{gb .Total.UsageBytes}}</b></div>
 </div>
 
-<p><a href="/sub">Change subscriptions</a></p>
-{{range .Subs}}{{if or .On .History}}
-<h2>Subscription {{.Slot}} hosts · window {{clock .Cur.Start}} (ends in {{.EndsIn}})</h2>
+{{with .Sub}}
+<h2>Subscription hosts · window {{clock .Cur.Start}} (ends in {{.EndsIn}}) · <a href="/sub">change subscriptions</a></h2>
 {{if .On}}
-<div class="cards">
- <div class="card">Subscription<b style="font-size:14px">{{.Cur.Sub}}</b></div>
- <div class="card">Fetches OK<b class="good">{{.Cur.Fetches}}</b></div>
- <div class="card">Fetches failed<b class="{{if .Cur.Failed}}bad{{end}}">{{.Cur.Failed}}</b></div>
- <div class="card">Configs now<b>{{.Cur.LastConfigs}}</b><small>min {{.Cur.MinConfigs}} · max {{.Cur.MaxConfigs}}</small></div>
- <div class="card">Configs seen<b>{{len .Cur.Configs}}</b></div>
- <div class="card">Distinct hosts<b>{{.Cur.HostCount}}</b></div>
-</div>
-{{if .Cur.LastErr}}<p class="bad"><b>Last fetch error:</b> {{.Cur.LastErr}}</p>{{end}}
+{{template "sources" .Cur}}
 {{template "hosts" .Cur.Configs}}
-{{else}}<p>Off.</p>{{end}}
-{{if .History}}<h2>Subscription {{.Slot}} · previous windows</h2>
-{{range $i, $w := .History}}{{if lt $i 30}}
-<details><summary>{{clock $w.Start}} → {{clock $w.End}} · {{$w.Sub}} · {{$w.Fetches}} fetches{{if $w.Failed}}, <span class="bad">{{$w.Failed}} failed</span>{{end}} · configs {{$w.MinConfigs}}–{{$w.MaxConfigs}} · {{$w.HostCount}} hosts</summary>
-{{template "hosts" $w.Configs}}</details>{{end}}{{end}}
+{{else}}<p>Off. <a href="/sub">Set subscriptions</a> to start counting hosts.</p>{{end}}
+{{with .Prev}}
+<h2>Previous window · {{clock .Start}} → {{clock .End}}</h2>
+{{template "sources" .}}
+{{template "hosts" .Configs}}
 {{end}}
-{{end}}{{end}}
+{{if .History}}<h2>Older windows</h2>
+{{range $i, $w := .History}}{{if lt $i 30}}
+<details><summary>{{clock $w.Start}} → {{clock $w.End}} · {{len $w.Configs}} configs · {{$w.HostCount}} hosts</summary>
+{{template "sources" $w}}{{template "hosts" $w.Configs}}</details>{{end}}{{end}}
+{{end}}
+{{end}}
 
 <h2>Recent cycles</h2>
 <table><tr><th>Time</th><th>Duration</th><th>Rebecca</th><th>Panel</th><th>Created</th><th>Adopted</th><th>Updated</th><th>Disabled</th><th>Resets</th><th>Usage</th><th>Errors</th><th>Result</th></tr>
@@ -289,19 +361,22 @@ tr.err td{background:#fdecea}
 <table>{{range .Logs}}<tr{{if isErr .Text}} class="err"{{end}}><td style="width:150px">{{clock .At}}</td><td class="log">{{.Text}}</td></tr>
 {{else}}<tr><td>empty</td></tr>{{end}}</table>
 </main></body></html>
+{{define "sources"}}<table style="margin-bottom:10px"><tr><th>#</th><th>Subscription</th><th>Status</th><th>Fetches OK</th><th>Failed</th><th>Configs now</th><th>Min–max</th></tr>
+{{range $i, $s := .Sources}}{{if or $s.Sub $s.Fetches $s.Failed}}<tr{{if $s.LastErr}} class="err"{{end}}><td>{{inc $i}}</td><td>{{$s.Sub}}</td><td>{{if $s.LastErr}}<span class="bad">{{$s.LastErr}}</span>{{else if $s.Fetches}}<span class="good">OK</span>{{else}}waiting{{end}}</td><td>{{$s.Fetches}}</td><td>{{$s.Failed}}</td><td>{{$s.LastConfigs}}</td><td>{{$s.MinConfigs}}–{{$s.MaxConfigs}}</td></tr>{{end}}{{end}}
+</table><p><small>{{len .Configs}} configs · {{.HostCount}} distinct hosts</small></p>{{end}}
 {{define "hosts"}}<table><tr><th>Config</th><th>Total</th><th>Hosts (count)</th></tr>
 {{range .}}<tr><td>{{if .Name}}{{.Name}}{{else}}(no name){{end}}</td><td>{{.Count}}</td><td>{{range .Hosts}}<div>{{.Host}} <b>×{{.Count}}</b></div>{{end}}{{if .More}}<div><small>+{{.More}} more</small></div>{{end}}</td></tr>
 {{else}}<tr><td colspan="3">nothing yet</td></tr>{{end}}</table>{{end}}`))
 
-var subFormTemplate = template.Must(template.New("sub").Parse(`<!doctype html>
+var subFormTemplate = template.Must(template.New("sub").Funcs(template.FuncMap{"inc": func(i int) int { return i + 1 }}).Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>pgsync · subscription</title>
 <style>body{font:14px system-ui,sans-serif;max-width:700px;margin:40px auto;padding:0 20px}input{width:100%;padding:8px;font:inherit;box-sizing:border-box}button{margin-top:10px;padding:8px 16px;font:inherit}</style>
 </head><body>
 <h2>Subscriptions to monitor</h2>
-<p>Each is fetched every 15 seconds; config hosts are counted per 15-minute window. Changing one closes its current window (kept in history) and starts a new one. Leave a field empty to turn it off.</p>
+<p>Each is fetched every 15 seconds; config hosts of all of them are counted together per 15-minute window. Changing any closes the current window (kept in history) and starts a new one. Leave a field empty to turn it off.</p>
 <form method="post" action="/sub">
-{{range .Subs}}<p><label for="url{{.Slot}}">Subscription {{.Slot}}</label>
-<input id="url{{.Slot}}" name="url{{.Slot}}" type="url" value="{{.URL}}" placeholder="https://panel.example/sub/..."></p>
-{{end}}<button type="submit">Save</button> &nbsp;<a href="/">back</a>
+{{with .Sub}}{{range $i, $u := .URLs}}<p><label for="url{{inc $i}}">Subscription {{inc $i}}</label>
+<input id="url{{inc $i}}" name="url{{inc $i}}" type="url" value="{{$u}}" placeholder="https://panel.example/sub/..."></p>
+{{end}}{{end}}<button type="submit">Save</button> &nbsp;<a href="/">back</a>
 </form></body></html>`))

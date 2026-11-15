@@ -19,18 +19,25 @@ import (
 	"github.com/ali-ar1/pgsync/syncer"
 )
 
-// Each subscription monitor fetches one subscription every subEvery and counts,
-// per subWindow, how often each config's host (the Host header, else the
-// address) appeared. Closed windows are kept (newest last) in a JSON file next
-// to the settings file. PasarGuard caches a rendered subscription for 15s, so
-// fetching faster only repeats the same random pick.
+// The subscription monitor fetches up to subSlots subscriptions every subEvery
+// and counts, per subWindow, how often each config (by name) used each host
+// (the Host header, else the address). The subscriptions share one table.
+// PasarGuard caches a rendered subscription for 15s, so fetching faster only
+// repeats the same random pick. Closed windows are kept in a JSON file.
 const (
+	subSlots    = 3
 	subEvery    = 15 * time.Second
 	subWindow   = 15 * time.Minute
 	keepWindows = 200 // about two days
 	maxSubBody  = 5 << 20
 	showHosts   = 8 // hosts listed per config in the panel
 )
+
+// subKeys are the settings keys of the subscription slots.
+var subKeys = [subSlots]string{keySubURL, keySubURL2, keySubURL3}
+
+// envMu serialises read-modify-write of the settings file.
+var envMu sync.Mutex
 
 type subConfig struct{ Host, Name string }
 
@@ -47,46 +54,53 @@ type configStat struct {
 	More  int        // further hosts not listed
 }
 
-// subWindowView is one 15-minute window, ready to show.
-type subWindowView struct {
-	Start, End  time.Time
-	Sub         string // masked subscription address
+// subSource is one subscription's fetch results within a window.
+type subSource struct {
+	Sub         string // masked address, "" = slot off
 	Fetches     int
 	Failed      int
 	MinConfigs  int
 	MaxConfigs  int
 	LastConfigs int
 	LastErr     string `json:",omitempty"`
-	HostCount   int    // distinct hosts
-	Configs     []configStat
 }
 
-// subKeys are the settings keys of the subscription slots shown in the panel.
-var subKeys = []string{keySubURL, keySubURL2, keySubURL3}
+// subWindowView is one 15-minute window, ready to show.
+type subWindowView struct {
+	Start, End time.Time
+	Sources    [subSlots]subSource
+	HostCount  int // distinct hosts
+	Configs    []configStat
+}
 
-// envMu serialises read-modify-write of the settings file.
-var envMu sync.Mutex
+// configAgg is the running count of one config; Slot/Index is where it was
+// last seen in the subscriptions, which orders the table like the links.
+type configAgg struct {
+	Slot, Index int
+	Hosts       map[string]*hostStat // lower(host) -> stat
+}
+
+// subState is the running window, saved across restarts.
+type subState struct {
+	URLs    [subSlots]string
+	Cur     subWindowView
+	Configs map[string]*configAgg
+}
 
 type subWatch struct {
 	mu       sync.Mutex
-	slot     int // 1-based
-	key      string
 	envPath  string
 	histPath string
-	url      string
+	urls     [subSlots]string
 	cur      subWindowView
-	configs  map[string]map[string]*hostStat // name -> lower(host) -> stat
-	history  []subWindowView
+	configs  map[string]*configAgg
+	history  []subWindowView // newest last
 	client   *http.Client
 }
 
-func newSubWatch(envPath string, slot int, subURL string, now time.Time) *subWatch {
-	hist := "sub_history.json"
-	if slot > 1 {
-		hist = fmt.Sprintf("sub_history_%d.json", slot)
-	}
-	w := &subWatch{slot: slot, key: subKeys[slot-1], envPath: envPath, histPath: filepath.Join(filepath.Dir(envPath), hist),
-		url: subURL, client: &http.Client{Timeout: 10 * time.Second}}
+func newSubWatch(envPath string, urls [subSlots]string, now time.Time) *subWatch {
+	w := &subWatch{envPath: envPath, histPath: filepath.Join(filepath.Dir(envPath), "sub_windows.json"),
+		urls: urls, client: &http.Client{Timeout: 10 * time.Second}}
 	if data, err := os.ReadFile(w.histPath); err == nil {
 		_ = json.Unmarshal(data, &w.history)
 	}
@@ -106,19 +120,26 @@ func maskSub(raw string) string {
 	return u.Host + tail
 }
 
-// startWindow must be called with mu held (or before the watch is shared).
+// startWindow, view and closeWindow need mu held (or an unshared watch).
 func (w *subWatch) startWindow(now time.Time) {
-	w.cur = subWindowView{Start: now, Sub: maskSub(w.url)}
-	w.configs = map[string]map[string]*hostStat{}
+	w.cur = subWindowView{Start: now}
+	for i, u := range w.urls {
+		w.cur.Sources[i].Sub = maskSub(u)
+	}
+	w.configs = map[string]*configAgg{}
 }
 
 func (w *subWatch) view() subWindowView {
 	v := w.cur
-	v.Configs = make([]configStat, 0, len(w.configs))
+	type ordered struct {
+		configStat
+		slot, index int
+	}
+	list := make([]ordered, 0, len(w.configs))
 	distinct := map[string]bool{}
-	for name, hosts := range w.configs {
+	for name, agg := range w.configs {
 		c := configStat{Name: name}
-		for key, h := range hosts {
+		for key, h := range agg.Hosts {
 			distinct[key] = true
 			c.Count += h.Count
 			c.Hosts = append(c.Hosts, *h)
@@ -133,120 +154,199 @@ func (w *subWatch) view() subWindowView {
 			c.More = len(c.Hosts) - showHosts
 			c.Hosts = c.Hosts[:showHosts]
 		}
-		v.Configs = append(v.Configs, c)
+		list = append(list, ordered{c, agg.Slot, agg.Index})
 	}
-	sort.Slice(v.Configs, func(i, j int) bool {
-		if v.Configs[i].Count != v.Configs[j].Count {
-			return v.Configs[i].Count > v.Configs[j].Count
+	sort.Slice(list, func(i, j int) bool {
+		a, b := list[i], list[j]
+		if a.slot != b.slot {
+			return a.slot < b.slot
 		}
-		return v.Configs[i].Name < v.Configs[j].Name
+		if a.index != b.index {
+			return a.index < b.index
+		}
+		return a.Name < b.Name
 	})
+	v.Configs = make([]configStat, len(list))
+	for i := range list {
+		v.Configs[i] = list[i].configStat
+	}
 	v.HostCount = len(distinct)
 	return v
 }
 
-// closeWindow archives the current window if it saw any fetch. mu held.
+// closeWindow archives the current window if it saw any fetch.
 func (w *subWatch) closeWindow(now time.Time) {
-	if w.cur.Fetches+w.cur.Failed > 0 {
+	seen := false
+	for _, s := range w.cur.Sources {
+		seen = seen || s.Fetches+s.Failed > 0
+	}
+	if seen {
 		v := w.view()
 		v.End = now
+		if limit := v.Start.Add(subWindow); v.End.After(limit) {
+			v.End = limit // e.g. the service was stopped across the window end
+		}
 		w.history = append(w.history, v)
 		if len(w.history) > keepWindows {
 			w.history = w.history[len(w.history)-keepWindows:]
 		}
 		if data, err := json.Marshal(w.history); err == nil {
-			_ = os.WriteFile(w.histPath, data, 0o600)
+			_ = writeFileAtomic(w.histPath, data)
 		}
 	}
 	w.startWindow(now)
 }
 
-// add records one fetch result.
-func (w *subWatch) add(now time.Time, configs []subConfig, err error) {
+// add records the results of one round of fetches (nil for a slot that is off).
+func (w *subWatch) add(now time.Time, results [subSlots]*fetchResult) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if now.Sub(w.cur.Start) >= subWindow {
 		w.closeWindow(now)
 	}
-	if err != nil {
-		w.cur.Failed++
-		w.cur.LastErr = err.Error()
-		return
-	}
-	n := len(configs)
-	if w.cur.Fetches == 0 || n < w.cur.MinConfigs {
-		w.cur.MinConfigs = n
-	}
-	if n > w.cur.MaxConfigs {
-		w.cur.MaxConfigs = n
-	}
-	w.cur.Fetches++
-	w.cur.LastConfigs = n
-	w.cur.LastErr = ""
-	for _, c := range configs {
-		hosts := w.configs[c.Name]
-		if hosts == nil {
-			hosts = map[string]*hostStat{}
-			w.configs[c.Name] = hosts
+	for slot, r := range results {
+		if r == nil {
+			continue
 		}
-		key := strings.ToLower(c.Host)
-		h := hosts[key]
-		if h == nil {
-			h = &hostStat{Host: c.Host}
-			hosts[key] = h
+		src := &w.cur.Sources[slot]
+		if r.err != nil {
+			src.Failed++
+			src.LastErr = r.err.Error()
+			continue
 		}
-		h.Count++
+		n := len(r.configs)
+		if src.Fetches == 0 || n < src.MinConfigs {
+			src.MinConfigs = n
+		}
+		if n > src.MaxConfigs {
+			src.MaxConfigs = n
+		}
+		src.Fetches++
+		src.LastConfigs = n
+		src.LastErr = ""
+		placed := map[string]bool{}
+		for index, c := range r.configs {
+			agg := w.configs[c.Name]
+			if agg == nil {
+				agg = &configAgg{Slot: slot, Index: index, Hosts: map[string]*hostStat{}}
+				w.configs[c.Name] = agg
+			}
+			// Follow the current link order; an earlier subscription wins.
+			if !placed[c.Name] && slot <= agg.Slot {
+				agg.Slot, agg.Index = slot, index
+			}
+			placed[c.Name] = true
+			key := strings.ToLower(c.Host)
+			h := agg.Hosts[key]
+			if h == nil {
+				h = &hostStat{Host: c.Host}
+				agg.Hosts[key] = h
+			}
+			h.Count++
+		}
 	}
 }
 
-// setURL switches (or turns off, with "") the subscription: the running
-// window is archived, a new one starts, and the address is saved.
-func (w *subWatch) setURL(raw string, now time.Time) error {
-	raw = strings.TrimSpace(raw)
-	if raw != "" {
-		u, err := url.Parse(raw)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return errors.New("subscription must be an http(s) address")
-		}
+func validSubURL(raw string) error {
+	if raw == "" {
+		return nil
 	}
-	envMu.Lock()
-	v, err := syncer.ReadEnvFile(w.envPath)
-	if err == nil {
-		v[w.key] = raw
-		err = os.WriteFile(w.envPath, []byte(syncer.FormatEnv(v, envOrder)), 0o600)
-	}
-	envMu.Unlock()
-	if err != nil {
-		return err
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if raw != w.url {
-		w.closeWindow(now)
-		w.url = raw
-		w.cur.Sub = maskSub(raw)
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("subscription must be an http(s) address")
 	}
 	return nil
 }
 
+// setURLs saves the subscriptions; if any changed, the running window is
+// archived and a new one starts. It reports whether anything changed.
+func (w *subWatch) setURLs(urls [subSlots]string, now time.Time) (bool, error) {
+	for i := range urls {
+		urls[i] = strings.TrimSpace(urls[i])
+		if err := validSubURL(urls[i]); err != nil {
+			return false, fmt.Errorf("subscription %d: %w", i+1, err)
+		}
+	}
+	w.mu.Lock()
+	same := urls == w.urls
+	w.mu.Unlock()
+	if same {
+		return false, nil
+	}
+	envMu.Lock()
+	v, err := syncer.ReadEnvFile(w.envPath)
+	if err == nil {
+		for i, key := range subKeys {
+			v[key] = urls[i]
+		}
+		err = os.WriteFile(w.envPath, []byte(syncer.FormatEnv(v, envOrder)), 0o600)
+	}
+	envMu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.closeWindow(now)
+	w.urls = urls
+	w.startWindow(now)
+	return true, nil
+}
+
 type subSnapshot struct {
-	Slot    int
-	URL     string
+	URLs    [subSlots]string
 	On      bool
 	Cur     subWindowView
 	EndsIn  string
-	History []subWindowView // newest first
+	Prev    *subWindowView
+	History []subWindowView // newest first, without Prev
 }
 
 func (w *subWatch) snapshot(now time.Time) subSnapshot {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	s := subSnapshot{Slot: w.slot, URL: w.url, On: w.url != "", Cur: w.view(),
+	s := subSnapshot{URLs: w.urls, Cur: w.view(),
 		EndsIn: (subWindow - now.Sub(w.cur.Start)).Round(time.Second).String()}
+	for _, u := range w.urls {
+		s.On = s.On || u != ""
+	}
 	for i := len(w.history) - 1; i >= 0; i-- {
 		s.History = append(s.History, w.history[i])
 	}
+	if len(s.History) > 0 {
+		prev := s.History[0]
+		s.Prev = &prev
+		s.History = s.History[1:]
+	}
 	return s
+}
+
+// stateJSON and restore carry the running window across a restart.
+func (w *subWatch) stateJSON() (json.RawMessage, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return json.Marshal(subState{URLs: w.urls, Cur: w.cur, Configs: w.configs})
+}
+
+func (w *subWatch) restore(st subState, now time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if st.Configs == nil || st.Cur.Start.IsZero() {
+		return
+	}
+	urls := w.urls
+	w.urls, w.cur, w.configs = st.URLs, st.Cur, st.Configs
+	w.cur.Configs = nil
+	if urls != st.URLs || now.Sub(w.cur.Start) >= subWindow {
+		w.closeWindow(now)
+		w.urls = urls
+		w.startWindow(now)
+	}
+}
+
+type fetchResult struct {
+	configs []subConfig
+	err     error
 }
 
 func (w *subWatch) fetch(ctx context.Context, subURL string) ([]subConfig, error) {
@@ -273,29 +373,43 @@ func (w *subWatch) fetch(ctx context.Context, subURL string) ([]subConfig, error
 	return configs, nil
 }
 
-// loop fetches every subEvery until ctx ends. Errors are logged only when
-// they start or stop, not every 5 seconds.
+// loop fetches every subscription every subEvery until ctx ends. Errors are
+// logged only when they start or stop, not on every fetch.
 func (w *subWatch) loop(ctx context.Context, logf func(string, ...any)) {
 	ticker := time.NewTicker(subEvery)
 	defer ticker.Stop()
-	lastErr := ""
+	var lastErr [subSlots]string
 	for {
 		w.mu.Lock()
-		subURL := w.url
+		urls := w.urls
 		w.mu.Unlock()
-		if subURL != "" {
-			configs, err := w.fetch(ctx, subURL)
-			if ctx.Err() != nil {
-				return
+		var results [subSlots]*fetchResult
+		var wg sync.WaitGroup
+		for i, u := range urls {
+			if u == "" {
+				continue
 			}
-			w.add(time.Now(), configs, err)
+			results[i] = &fetchResult{}
+			wg.Add(1)
+			go func(r *fetchResult, u string) {
+				defer wg.Done()
+				r.configs, r.err = w.fetch(ctx, u)
+			}(results[i], u)
+		}
+		wg.Wait()
+		if ctx.Err() != nil {
+			return
+		}
+		w.add(time.Now(), results)
+		for i, r := range results {
 			switch {
-			case err != nil && err.Error() != lastErr:
-				logf("subscription %d fetch failed: %v", w.slot, err)
-				lastErr = err.Error()
-			case err == nil && lastErr != "":
-				logf("subscription %d fetch ok again (%d configs)", w.slot, len(configs))
-				lastErr = ""
+			case r == nil:
+			case r.err != nil && r.err.Error() != lastErr[i]:
+				logf("subscription %d fetch failed: %v", i+1, r.err)
+				lastErr[i] = r.err.Error()
+			case r.err == nil && lastErr[i] != "":
+				logf("subscription %d fetch ok again (%d configs)", i+1, len(r.configs))
+				lastErr[i] = ""
 			}
 		}
 		select {
@@ -304,6 +418,14 @@ func (w *subWatch) loop(ctx context.Context, logf func(string, ...any)) {
 		case <-ticker.C:
 		}
 	}
+}
+
+func writeFileAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func decodeB64(s string) (string, bool) {

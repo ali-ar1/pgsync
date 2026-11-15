@@ -38,65 +38,135 @@ func TestParseSubFormats(t *testing.T) {
 	}
 }
 
-func TestSubWindowCountsRollsOverAndSwitches(t *testing.T) {
-	dir := t.TempDir()
-	envPath := filepath.Join(dir, ".env")
+func res(configs ...subConfig) *fetchResult { return &fetchResult{configs: configs} }
+
+func names(cs []configStat) string {
+	var out []string
+	for _, c := range cs {
+		out = append(out, c.Name)
+	}
+	return strings.Join(out, ",")
+}
+
+func newTestEnv(t *testing.T) string {
+	envPath := filepath.Join(t.TempDir(), ".env")
 	if err := os.WriteFile(envPath, []byte("PG_URL=\"x\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	w := newSubWatch(envPath, 1, "https://p.example/sub/aaaaaaaaaa", t0)
+	return envPath
+}
 
-	w.add(t0.Add(5*time.Second), []subConfig{{"h1", "A"}, {"h1", "B"}, {"h2", "A"}}, nil)
-	w.add(t0.Add(10*time.Second), []subConfig{{"H1", "A"}}, nil) // fewer configs, same host
-	w.add(t0.Add(15*time.Second), nil, errors.New("timeout"))
-	s := w.snapshot(t0.Add(20 * time.Second))
-	if s.Cur.Fetches != 2 || s.Cur.Failed != 1 || s.Cur.MinConfigs != 1 || s.Cur.MaxConfigs != 3 || s.Cur.HostCount != 2 || len(s.Cur.Configs) != 2 {
-		t.Fatalf("window: %+v", s.Cur)
+func TestSubWindowMergesOrdersRollsOverAndSwitches(t *testing.T) {
+	envPath := newTestEnv(t)
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	w := newSubWatch(envPath, [subSlots]string{"https://p.example/sub/aaaaaaaaaa", "", "https://r.example/sub/cccccccccc"}, t0)
+
+	// Subscription 1 lists B before A; subscription 3 adds C and also has A.
+	w.add(t0.Add(15*time.Second), [subSlots]*fetchResult{
+		res(subConfig{"h1", "B"}, subConfig{"h1", "A"}, subConfig{"h2", "A"}), nil,
+		res(subConfig{"h3", "C"}, subConfig{"H1", "A"})})
+	w.add(t0.Add(30*time.Second), [subSlots]*fetchResult{{err: errors.New("timeout")}, nil, res(subConfig{"h3", "C"})})
+	s := w.snapshot(t0.Add(40 * time.Second))
+	if got := names(s.Cur.Configs); got != "B,A,C" {
+		t.Fatalf("order = %s, want subscription order B,A,C", got)
 	}
-	if c := s.Cur.Configs[0]; c.Name != "A" || c.Count != 3 || len(c.Hosts) != 2 || c.Hosts[0] != (hostStat{"h1", 2}) || c.Hosts[1] != (hostStat{"h2", 1}) {
-		t.Fatalf("config A: %+v", c)
+	if a := s.Cur.Configs[1]; a.Count != 3 || a.Hosts[0] != (hostStat{"h1", 2}) || a.Hosts[1] != (hostStat{"h2", 1}) {
+		t.Fatalf("merged A: %+v", a)
 	}
+	s1, s3 := s.Cur.Sources[0], s.Cur.Sources[2]
+	if s1.Fetches != 1 || s1.Failed != 1 || s1.LastErr != "timeout" || s3.Fetches != 2 || s3.MinConfigs != 1 || s3.MaxConfigs != 2 || s.Cur.Sources[1].Sub != "" {
+		t.Fatalf("sources: %+v", s.Cur.Sources)
+	}
+	if s.Cur.HostCount != 3 {
+		t.Fatalf("distinct hosts = %d", s.Cur.HostCount)
+	}
+
 	for i := 0; i < showHosts+3; i++ {
-		w.add(t0.Add(20*time.Second), []subConfig{{fmt.Sprintf("x%d", i), "many"}}, nil)
+		w.add(t0.Add(50*time.Second), [subSlots]*fetchResult{res(subConfig{fmt.Sprintf("x%d", i), "many"})})
 	}
-	for _, c := range w.snapshot(t0.Add(25 * time.Second)).Cur.Configs {
+	for _, c := range w.snapshot(t0.Add(55 * time.Second)).Cur.Configs {
 		if c.Name == "many" && (len(c.Hosts) != showHosts || c.More != 3) {
 			t.Fatalf("host cap: %+v", c)
 		}
 	}
 
-	w.add(t0.Add(subWindow+time.Second), []subConfig{{"h9", "Z"}}, nil) // new window
+	w.add(t0.Add(subWindow+time.Second), [subSlots]*fetchResult{res(subConfig{"h9", "Z"})}) // new window
 	s = w.snapshot(t0.Add(subWindow + 2*time.Second))
-	if len(s.History) != 1 || len(s.History[0].Configs) != 3 || len(s.Cur.Configs) != 1 || s.Cur.Configs[0].Hosts[0].Host != "h9" {
-		t.Fatalf("rollover: history=%+v cur=%+v", s.History, s.Cur)
+	if s.Prev == nil || len(s.History) != 0 || len(s.Prev.Configs) != 4 || !s.Prev.End.Equal(t0.Add(subWindow)) || names(s.Cur.Configs) != "Z" {
+		t.Fatalf("rollover: prev=%+v history=%d cur=%+v", s.Prev, len(s.History), s.Cur)
 	}
 
-	if err := w.setURL("ftp://bad", t0); err == nil {
+	if _, err := w.setURLs([subSlots]string{"ftp://bad"}, t0); err == nil {
 		t.Fatal("bad address accepted")
 	}
-	if err := w.setURL("https://q.example/sub/bbbbbbbbbb", t0.Add(subWindow+3*time.Second)); err != nil {
-		t.Fatal(err)
+	same := s.URLs
+	if changed, err := w.setURLs(same, t0.Add(subWindow+3*time.Second)); err != nil || changed {
+		t.Fatalf("unchanged save: changed=%v err=%v", changed, err)
 	}
-	s = w.snapshot(t0.Add(subWindow + 4*time.Second))
-	if len(s.History) != 2 || s.Cur.Fetches != 0 || s.Cur.Sub != "q.example…bbbbbb" {
-		t.Fatalf("switch: history=%d cur=%+v", len(s.History), s.Cur)
+	if changed, err := w.setURLs([subSlots]string{"https://q.example/sub/bbbbbbbbbb"}, t0.Add(subWindow+4*time.Second)); err != nil || !changed {
+		t.Fatalf("switch: changed=%v err=%v", changed, err)
 	}
-	if v, _ := syncer.ReadEnvFile(envPath); v[keySubURL] != "https://q.example/sub/bbbbbbbbbb" || v["PG_URL"] != "x" {
+	s = w.snapshot(t0.Add(subWindow + 5*time.Second))
+	if s.Prev == nil || len(s.History) != 1 || s.Cur.Sources[0].Sub != "q.example…bbbbbb" || s.Cur.Sources[2].Sub != "" || len(s.Cur.Configs) != 0 {
+		t.Fatalf("switch: %+v", s)
+	}
+	if v, _ := syncer.ReadEnvFile(envPath); v[keySubURL] != "https://q.example/sub/bbbbbbbbbb" || v[keySubURL3] != "" || v["PG_URL"] != "x" {
 		t.Fatalf("env not saved: %v", v)
 	}
-	if again := newSubWatch(envPath, 1, "", t0); len(again.history) != 2 {
+	if again := newSubWatch(envPath, [subSlots]string{}, t0); len(again.history) != 2 {
 		t.Fatalf("history not persisted: %d", len(again.history))
 	}
 }
 
-func TestSubFormRefusesCrossSitePost(t *testing.T) {
-	envPath := filepath.Join(t.TempDir(), ".env")
-	_ = os.WriteFile(envPath, nil, 0o600)
+func TestPanelStateSurvivesRestart(t *testing.T) {
+	envPath := newTestEnv(t)
+	statePath := filepath.Join(filepath.Dir(envPath), "panel_state.json")
+	urls := [subSlots]string{"https://p.example/sub/aaaaaaaaaa"}
+	now := time.Now()
+
 	m := newMonitor("p")
-	for i := range subKeys {
-		m.subs = append(m.subs, newSubWatch(envPath, i+1, "", time.Now()))
+	m.sub = newSubWatch(envPath, urls, now)
+	m.record(syncer.Stats{RebeccaUsers: 18109, Created: 2}, nil)
+	m.logf("update %q failed: %v", "ali", "timeout")
+	m.sub.add(now, [subSlots]*fetchResult{res(subConfig{"h1", "A"})})
+	if err := m.save(statePath); err != nil {
+		t.Fatal(err)
 	}
+
+	// Same subscriptions, restarted within the window: everything continues.
+	m2 := newMonitor("p")
+	m2.sub = newSubWatch(envPath, urls, now.Add(time.Minute))
+	m2.load(statePath, now.Add(time.Minute))
+	s := m2.snapshot()
+	if s.Last == nil || s.Last.Stats.RebeccaUsers != 18109 || s.Total.Created != 2 || len(s.Logs) != 1 || !s.Started.Equal(m.since) {
+		t.Fatalf("monitor not restored: %+v", s)
+	}
+	m2.sub.add(now.Add(time.Minute), [subSlots]*fetchResult{res(subConfig{"h1", "A"})})
+	if c := m2.snapshot().Sub.Cur.Configs; len(c) != 1 || c[0].Count != 2 {
+		t.Fatalf("window not continued: %+v", c)
+	}
+
+	// Restarted after the window ended: the saved window becomes the previous one.
+	m3 := newMonitor("p")
+	m3.sub = newSubWatch(envPath, urls, now.Add(time.Hour))
+	m3.load(statePath, now.Add(time.Hour))
+	if sub := m3.snapshot().Sub; sub.Prev == nil || sub.Prev.Configs[0].Count != 1 || len(sub.Cur.Configs) != 0 {
+		t.Fatalf("expired window not archived: %+v", sub)
+	}
+
+	// A corrupt file is ignored.
+	_ = os.WriteFile(statePath, []byte("{"), 0o600)
+	m4 := newMonitor("p")
+	m4.load(statePath, now)
+	if len(m4.snapshot().Cycles) != 0 {
+		t.Fatal("corrupt state loaded")
+	}
+}
+
+func TestSubFormRefusesCrossSitePost(t *testing.T) {
+	envPath := newTestEnv(t)
+	m := newMonitor("p")
+	m.sub = newSubWatch(envPath, [subSlots]string{}, time.Now())
 	h := m.handler("admin", "secret1")
 	post := func(origin string, form url.Values) int {
 		req := httptest.NewRequest("POST", "https://panel.example:2083/sub", strings.NewReader(form.Encode()))
@@ -107,29 +177,28 @@ func TestSubFormRefusesCrossSitePost(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		return rec.Code
 	}
-	first := url.Values{"url1": {"https://s.example/sub/x"}}
-	if code := post("https://evil.example", first); code != http.StatusForbidden {
+	form := url.Values{"url1": {"https://s.example/sub/x"}, "url3": {"https://t.example/sub/y"}}
+	if code := post("https://evil.example", form); code != http.StatusForbidden {
 		t.Fatalf("cross-site: %d", code)
 	}
-	if code := post("https://panel.example:2083", first); code != http.StatusSeeOther || m.subs[0].snapshot(time.Now()).URL != "https://s.example/sub/x" {
+	if code := post("https://panel.example:2083", form); code != http.StatusSeeOther {
 		t.Fatalf("same-site: %d", code)
-	}
-	m.subs[0].add(time.Now(), []subConfig{{"h1", ""}}, nil)
-	both := url.Values{"url1": {"https://s.example/sub/x"}, "url3": {"https://t.example/sub/y"}}
-	if code := post("", both); code != http.StatusSeeOther {
-		t.Fatalf("second save: %d", code)
-	}
-	if s1 := m.subs[0].snapshot(time.Now()); s1.Cur.Fetches != 1 || len(s1.History) != 0 {
-		t.Fatalf("unchanged subscription 1 was reset: %+v", s1.Cur)
 	}
 	if v, _ := syncer.ReadEnvFile(envPath); v[keySubURL] != "https://s.example/sub/x" || v[keySubURL3] != "https://t.example/sub/y" || v[keySubURL2] != "" {
 		t.Fatalf("env: %v", v)
 	}
-	req := httptest.NewRequest("GET", "/", nil)
-	req.SetBasicAuth("admin", "secret1")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if !strings.Contains(rec.Body.String(), "s.example") {
-		t.Fatalf("page lacks subscription section")
+	m.sub.add(time.Now(), [subSlots]*fetchResult{res(subConfig{"h1", "Germany"}), nil, res(subConfig{"h2", "Finland"})})
+	for _, path := range []string{"/", "/sub"} {
+		req := httptest.NewRequest("GET", path, nil)
+		req.SetBasicAuth("admin", "secret1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		body := rec.Body.String()
+		if rec.Code != 200 || !strings.Contains(body, "t.example") {
+			t.Fatalf("%s: %d\n%s", path, rec.Code, body)
+		}
+		if path == "/" && (!strings.Contains(body, "Germany") || !strings.Contains(body, ">OK<")) {
+			t.Fatalf("page lacks merged table or status:\n%s", body)
+		}
 	}
 }
