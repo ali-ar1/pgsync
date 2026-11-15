@@ -11,6 +11,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"errors"
 	"flag"
@@ -49,6 +50,11 @@ const (
 	keyLimitGB     = "PG_DATA_LIMIT_GB"
 	keyResetGB     = "PG_RESET_AT_GB"
 	keyConcurrency = "CONCURRENCY"
+	keyWebPort     = "WEB_PORT"
+	keyWebCert     = "WEB_CERT_FILE"
+	keyWebKey      = "WEB_KEY_FILE"
+	keyWebUser     = "WEB_USER"
+	keyWebPass     = "WEB_PASS"
 
 	defaultPanelURL   = "https://osirus.videobazi.com"
 	rebeccaEnvFile    = "/opt/rebecca/.env"
@@ -63,6 +69,7 @@ var envOrder = []string{
 	keyPanelURL, keyPanelUser, keyPanelPass,
 	keyRebHost, keyRebPort, keyRebName, keyRebUser, keyRebPass,
 	keyInterval, keyLimitGB, keyResetGB, keyConcurrency,
+	keyWebPort, keyWebCert, keyWebKey, keyWebUser, keyWebPass,
 }
 
 func defaultEnvPath() string {
@@ -238,7 +245,8 @@ func setup(ctx context.Context, envPath string) error {
 
 	// Rebecca's own settings give good defaults for the database host/user.
 	rebeccaURL := syncer.DatabaseURL{}
-	if rebeccaEnv, err := syncer.ReadEnvFile(rebeccaEnvFile); err == nil {
+	rebeccaEnv, rebeccaEnvErr := syncer.ReadEnvFile(rebeccaEnvFile)
+	if rebeccaEnvErr == nil {
 		if parsed, ok := syncer.ParseDatabaseURL(rebeccaEnv["SQLALCHEMY_DATABASE_URL"]); ok {
 			rebeccaURL = parsed
 		}
@@ -256,8 +264,12 @@ func setup(ctx context.Context, envPath string) error {
 	withDefault(v, keyLimitGB, defaultLimitGB)
 	withDefault(v, keyResetGB, defaultResetGB)
 	withDefault(v, keyConcurrency, defaultConcurrent)
+	// Rebecca's own TLS certificate is the likeliest one on this server.
+	withDefault(v, keyWebCert, rebeccaEnv["UVICORN_SSL_CERTFILE"])
+	withDefault(v, keyWebKey, rebeccaEnv["UVICORN_SSL_KEYFILE"])
+	withDefault(v, keyWebUser, "admin")
 
-	fmt.Println("== 1/3  Script database (MySQL) ==")
+	fmt.Println("== 1/4  Script database (MySQL) ==")
 	for {
 		v[keyStateUser] = p.ask("Database username", v[keyStateUser])
 		v[keyStatePass] = p.secret("Database password", v[keyStatePass])
@@ -277,7 +289,7 @@ func setup(ctx context.Context, envPath string) error {
 		}
 	}
 
-	fmt.Println("\n== 2/3  PasarGuard panel ==")
+	fmt.Println("\n== 2/4  PasarGuard panel ==")
 	for {
 		v[keyPanelURL] = strings.TrimRight(p.ask("Panel address", v[keyPanelURL]), "/")
 		v[keyPanelURL] = strings.TrimSuffix(v[keyPanelURL], "/dashboard")
@@ -305,7 +317,7 @@ func setup(ctx context.Context, envPath string) error {
 		}
 	}
 
-	fmt.Println("\n== 3/3  Rebecca database ==")
+	fmt.Println("\n== 3/4  Rebecca database ==")
 	for {
 		v[keyRebUser] = p.ask("Rebecca database username", v[keyRebUser])
 		v[keyRebPass] = p.secret("Rebecca database password", v[keyRebPass])
@@ -325,6 +337,28 @@ func setup(ctx context.Context, envPath string) error {
 		}
 	}
 
+	fmt.Println("\n== 4/4  Web panel (stats and errors over HTTPS) ==")
+	for {
+		v[keyWebPort] = p.ask("Panel port (empty = no web panel)", v[keyWebPort])
+		if v[keyWebPort] == "" {
+			break
+		}
+		v[keyWebCert] = p.ask("Certificate file (fullchain.pem)", v[keyWebCert])
+		v[keyWebKey] = p.ask("Private key file (privkey.pem)", v[keyWebKey])
+		v[keyWebUser] = p.ask("Panel login username", v[keyWebUser])
+		v[keyWebPass] = p.secret("Panel login password", v[keyWebPass])
+		fmt.Print("Checking... ")
+		err := checkWeb(v)
+		if err == nil {
+			fmt.Printf("OK, open https://<this-server-domain>:%s/\n", v[keyWebPort])
+			break
+		}
+		fmt.Printf("FAILED: %v\nTry again.\n", err)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+
 	if dir := filepath.Dir(envPath); dir != "" {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
@@ -336,6 +370,24 @@ func setup(ctx context.Context, envPath string) error {
 	_ = os.Chmod(envPath, 0o600)
 	fmt.Printf("\nSettings saved to %s\n", envPath)
 	return nil
+}
+
+// checkWeb validates the web panel settings before they are saved.
+func checkWeb(v map[string]string) error {
+	if port, err := strconv.Atoi(v[keyWebPort]); err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("port must be 1-65535")
+	}
+	if v[keyWebUser] == "" || len(v[keyWebPass]) < 6 {
+		return errors.New("username required and password must be at least 6 characters")
+	}
+	if _, err := tls.LoadX509KeyPair(v[keyWebCert], v[keyWebKey]); err != nil {
+		return fmt.Errorf("certificate: %w", err)
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort("", v[keyWebPort]))
+	if err != nil {
+		return fmt.Errorf("port in use? %w", err)
+	}
+	return ln.Close()
 }
 
 func firstNonEmpty(values ...string) string {
@@ -375,6 +427,11 @@ func run(ctx context.Context, envPath string, mode string) error {
 	}
 	defer rebeccaDB.Close()
 
+	mon := newMonitor(v[keyPanelURL])
+	if mode == "run" && v[keyWebPort] != "" {
+		go mon.serveWeb(ctx, v)
+	}
+
 	const gb = int64(1 << 30)
 	engine := &syncer.Engine{
 		Panel:   syncer.NewPanelClient(v[keyPanelURL], v[keyPanelUser], v[keyPanelPass]),
@@ -385,7 +442,7 @@ func run(ctx context.Context, envPath string, mode string) error {
 			ResetAt:     intSetting(v, keyResetGB, 250) * gb,
 			Concurrency: int(intSetting(v, keyConcurrency, 8)),
 			DryRun:      mode == "dry-run",
-			Logf:        log.Printf,
+			Logf:        mon.logf,
 		},
 	}
 	interval := time.Duration(intSetting(v, keyInterval, 60)) * time.Second
@@ -395,12 +452,13 @@ func run(ctx context.Context, envPath string, mode string) error {
 		cycleCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 		defer cancel()
 		stats, err := engine.RunOnce(cycleCtx)
+		mon.record(stats, err)
 		prefix := ""
 		if mode == "dry-run" {
 			prefix = "[dry-run, nothing changed] "
 		}
 		if err != nil {
-			log.Printf("%scycle failed: %v", prefix, err)
+			mon.logf("%scycle failed: %v", prefix, err)
 			return
 		}
 		log.Printf("%scycle ok in %s: rebecca=%d panel=%d created=%d adopted=%d updated=%d disabled=%d resets=%d usage=%d users/%.2f GB skipped=%d errors=%d",
