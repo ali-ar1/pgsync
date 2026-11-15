@@ -55,6 +55,7 @@ const (
 	keyWebKey      = "WEB_KEY_FILE"
 	keyWebUser     = "WEB_USER"
 	keyWebPass     = "WEB_PASS"
+	keySubURL      = "SUB_URL"
 
 	defaultPanelURL   = "https://osirus.videobazi.com"
 	rebeccaEnvFile    = "/opt/rebecca/.env"
@@ -69,7 +70,7 @@ var envOrder = []string{
 	keyPanelURL, keyPanelUser, keyPanelPass,
 	keyRebHost, keyRebPort, keyRebName, keyRebUser, keyRebPass,
 	keyInterval, keyLimitGB, keyResetGB, keyConcurrency,
-	keyWebPort, keyWebCert, keyWebKey, keyWebUser, keyWebPass,
+	keyWebPort, keyWebCert, keyWebKey, keyWebUser, keyWebPass, keySubURL,
 }
 
 func defaultEnvPath() string {
@@ -428,8 +429,12 @@ func run(ctx context.Context, envPath string, mode string) error {
 	defer rebeccaDB.Close()
 
 	mon := newMonitor(v[keyPanelURL])
-	if mode == "run" && v[keyWebPort] != "" {
-		go mon.serveWeb(ctx, v)
+	if mode == "run" {
+		mon.sub = newSubWatch(envPath, v[keySubURL], time.Now())
+		go mon.sub.loop(ctx, mon.logf)
+		if v[keyWebPort] != "" {
+			go mon.serveWeb(ctx, v)
+		}
 	}
 
 	const gb = int64(1 << 30)

@@ -27,6 +27,7 @@ type monitor struct {
 	logs    []logLine     // newest last
 	total   syncer.Stats  // sums since start
 	ok, bad int
+	sub     *subWatch // nil outside "run"
 }
 
 type cycleRecord struct {
@@ -95,6 +96,7 @@ type snapshot struct {
 	Cycles  []cycleRecord // newest first
 	Logs    []logLine     // newest first
 	Now     time.Time
+	Sub     *subSnapshot
 }
 
 func (m *monitor) snapshot() snapshot {
@@ -111,6 +113,10 @@ func (m *monitor) snapshot() snapshot {
 	if len(s.Cycles) > 0 {
 		last := s.Cycles[0]
 		s.Last = &last
+	}
+	if m.sub != nil {
+		sub := m.sub.snapshot(s.Now)
+		s.Sub = &sub
 	}
 	return s
 }
@@ -140,6 +146,27 @@ func (m *monitor) handler(user, pass string) http.Handler {
 	mux.HandleFunc("GET /api/stats", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(m.snapshot())
+	})
+	mux.HandleFunc("GET /sub", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = subFormTemplate.Execute(w, m.snapshot())
+	})
+	mux.HandleFunc("POST /sub", func(w http.ResponseWriter, r *http.Request) {
+		// Basic auth is sent by the browser on any site's form post; refuse cross-site posts.
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "https://"+r.Host && origin != "http://"+r.Host {
+			http.Error(w, "cross-site request refused", http.StatusForbidden)
+			return
+		}
+		if m.sub == nil {
+			http.Error(w, "subscription monitor is not running", http.StatusServiceUnavailable)
+			return
+		}
+		if err := m.sub.setURL(r.PostFormValue("url"), time.Now()); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		m.logf("subscription changed to %q", maskSub(r.PostFormValue("url")))
+		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
 	return basicAuth(user, pass, mux)
 }
@@ -225,6 +252,26 @@ tr.err td{background:#fdecea}
  <div class="card">Usage added<b>{{gb .Total.UsageBytes}}</b></div>
 </div>
 
+{{with .Sub}}
+<h2>Subscription hosts · window {{clock .Cur.Start}} (ends in {{.EndsIn}}) · <a href="/sub">change subscription</a></h2>
+{{if .On}}
+<div class="cards">
+ <div class="card">Subscription<b style="font-size:14px">{{.Cur.Sub}}</b></div>
+ <div class="card">Fetches OK<b class="good">{{.Cur.Fetches}}</b></div>
+ <div class="card">Fetches failed<b class="{{if .Cur.Failed}}bad{{end}}">{{.Cur.Failed}}</b></div>
+ <div class="card">Configs now<b>{{.Cur.LastConfigs}}</b><small>min {{.Cur.MinConfigs}} · max {{.Cur.MaxConfigs}}</small></div>
+ <div class="card">Distinct hosts<b>{{len .Cur.Hosts}}</b></div>
+</div>
+{{if .Cur.LastErr}}<p class="bad"><b>Last fetch error:</b> {{.Cur.LastErr}}</p>{{end}}
+{{template "hosts" .Cur.Hosts}}
+{{else}}<p>Off. <a href="/sub">Set a subscription</a> to start counting hosts.</p>{{end}}
+{{if .History}}<h2>Previous windows</h2>
+{{range $i, $w := .History}}{{if lt $i 30}}
+<details><summary>{{clock $w.Start}} → {{clock $w.End}} · {{$w.Sub}} · {{$w.Fetches}} fetches{{if $w.Failed}}, <span class="bad">{{$w.Failed}} failed</span>{{end}} · configs {{$w.MinConfigs}}–{{$w.MaxConfigs}} · {{len $w.Hosts}} hosts</summary>
+{{template "hosts" $w.Hosts}}</details>{{end}}{{end}}
+{{end}}
+{{end}}
+
 <h2>Recent cycles</h2>
 <table><tr><th>Time</th><th>Duration</th><th>Rebecca</th><th>Panel</th><th>Created</th><th>Adopted</th><th>Updated</th><th>Disabled</th><th>Resets</th><th>Usage</th><th>Errors</th><th>Result</th></tr>
 {{range .Cycles}}<tr{{if or .Err .Stats.Errors}} class="err"{{end}}><td>{{clock .At}}</td><td>{{ms .Stats.Duration}}</td><td>{{.Stats.RebeccaUsers}}</td><td>{{.Stats.PanelUsers}}</td><td>{{.Stats.Created}}</td><td>{{.Stats.Adopted}}</td><td>{{.Stats.Modified}}</td><td>{{.Stats.Disabled}}</td><td>{{.Stats.Resets}}</td><td>{{.Stats.UsageUsers}} / {{gb .Stats.UsageBytes}}</td><td>{{.Stats.Errors}}</td><td>{{if .Err}}<span class="bad">{{.Err}}</span>{{else}}ok{{end}}</td></tr>
@@ -234,4 +281,20 @@ tr.err td{background:#fdecea}
 <h2>Log (errors in red)</h2>
 <table>{{range .Logs}}<tr{{if isErr .Text}} class="err"{{end}}><td style="width:150px">{{clock .At}}</td><td class="log">{{.Text}}</td></tr>
 {{else}}<tr><td>empty</td></tr>{{end}}</table>
-</main></body></html>`))
+</main></body></html>
+{{define "hosts"}}<table><tr><th>Host</th><th>Count</th><th>Config names</th></tr>
+{{range .}}<tr><td>{{.Host}}</td><td>{{.Count}}</td><td>{{range $i, $n := .Names}}{{if $i}}, {{end}}{{$n}}{{end}}</td></tr>
+{{else}}<tr><td colspan="3">nothing yet</td></tr>{{end}}</table>{{end}}`))
+
+var subFormTemplate = template.Must(template.New("sub").Parse(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>pgsync · subscription</title>
+<style>body{font:14px system-ui,sans-serif;max-width:700px;margin:40px auto;padding:0 20px}input{width:100%;padding:8px;font:inherit;box-sizing:border-box}button{margin-top:10px;padding:8px 16px;font:inherit}</style>
+</head><body>
+<h2>Subscription to monitor</h2>
+<p>Fetched every 5 seconds; hosts are counted per 15-minute window. Changing it closes the current window (kept in history) and starts a new one. Leave empty to turn monitoring off.</p>
+<form method="post" action="/sub">
+<label for="url">Subscription address</label>
+<input id="url" name="url" type="url" value="{{with .Sub}}{{.URL}}{{end}}" placeholder="https://panel.example/sub/...">
+<button type="submit">Save</button> &nbsp;<a href="/">back</a>
+</form></body></html>`))
