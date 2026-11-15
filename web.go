@@ -266,15 +266,16 @@ tr.err td{background:#fdecea}
  <div class="card">Fetches OK<b class="good">{{.Cur.Fetches}}</b></div>
  <div class="card">Fetches failed<b class="{{if .Cur.Failed}}bad{{end}}">{{.Cur.Failed}}</b></div>
  <div class="card">Configs now<b>{{.Cur.LastConfigs}}</b><small>min {{.Cur.MinConfigs}} · max {{.Cur.MaxConfigs}}</small></div>
- <div class="card">Distinct hosts<b>{{len .Cur.Hosts}}</b></div>
+ <div class="card">Configs seen<b>{{len .Cur.Configs}}</b></div>
+ <div class="card">Distinct hosts<b>{{.Cur.HostCount}}</b></div>
 </div>
 {{if .Cur.LastErr}}<p class="bad"><b>Last fetch error:</b> {{.Cur.LastErr}}</p>{{end}}
-{{template "hosts" .Cur.Hosts}}
+{{template "hosts" .Cur.Configs}}
 {{else}}<p>Off.</p>{{end}}
 {{if .History}}<h2>Subscription {{.Slot}} · previous windows</h2>
 {{range $i, $w := .History}}{{if lt $i 30}}
-<details><summary>{{clock $w.Start}} → {{clock $w.End}} · {{$w.Sub}} · {{$w.Fetches}} fetches{{if $w.Failed}}, <span class="bad">{{$w.Failed}} failed</span>{{end}} · configs {{$w.MinConfigs}}–{{$w.MaxConfigs}} · {{len $w.Hosts}} hosts</summary>
-{{template "hosts" $w.Hosts}}</details>{{end}}{{end}}
+<details><summary>{{clock $w.Start}} → {{clock $w.End}} · {{$w.Sub}} · {{$w.Fetches}} fetches{{if $w.Failed}}, <span class="bad">{{$w.Failed}} failed</span>{{end}} · configs {{$w.MinConfigs}}–{{$w.MaxConfigs}} · {{$w.HostCount}} hosts</summary>
+{{template "hosts" $w.Configs}}</details>{{end}}{{end}}
 {{end}}
 {{end}}{{end}}
 
@@ -288,8 +289,8 @@ tr.err td{background:#fdecea}
 <table>{{range .Logs}}<tr{{if isErr .Text}} class="err"{{end}}><td style="width:150px">{{clock .At}}</td><td class="log">{{.Text}}</td></tr>
 {{else}}<tr><td>empty</td></tr>{{end}}</table>
 </main></body></html>
-{{define "hosts"}}<table><tr><th>Host</th><th>Count</th><th>Config names</th></tr>
-{{range .}}<tr><td>{{.Host}}</td><td>{{.Count}}</td><td>{{range $i, $n := .Names}}{{if $i}}, {{end}}{{$n}}{{end}}</td></tr>
+{{define "hosts"}}<table><tr><th>Config</th><th>Total</th><th>Hosts (count)</th></tr>
+{{range .}}<tr><td>{{if .Name}}{{.Name}}{{else}}(no name){{end}}</td><td>{{.Count}}</td><td>{{range .Hosts}}<div>{{.Host}} <b>×{{.Count}}</b></div>{{end}}{{if .More}}<div><small>+{{.More}} more</small></div>{{end}}</td></tr>
 {{else}}<tr><td colspan="3">nothing yet</td></tr>{{end}}</table>{{end}}`))
 
 var subFormTemplate = template.Must(template.New("sub").Parse(`<!doctype html>

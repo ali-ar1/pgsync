@@ -29,6 +29,7 @@ const (
 	subWindow   = 15 * time.Minute
 	keepWindows = 200 // about two days
 	maxSubBody  = 5 << 20
+	showHosts   = 8 // hosts listed per config in the panel
 )
 
 type subConfig struct{ Host, Name string }
@@ -36,7 +37,14 @@ type subConfig struct{ Host, Name string }
 type hostStat struct {
 	Host  string
 	Count int
-	Names []string
+}
+
+// configStat is one config (by name) and the hosts it used, most used first.
+type configStat struct {
+	Name  string
+	Count int
+	Hosts []hostStat // at most showHosts
+	More  int        // further hosts not listed
 }
 
 // subWindowView is one 15-minute window, ready to show.
@@ -49,7 +57,8 @@ type subWindowView struct {
 	MaxConfigs  int
 	LastConfigs int
 	LastErr     string `json:",omitempty"`
-	Hosts       []hostStat
+	HostCount   int    // distinct hosts
+	Configs     []configStat
 }
 
 // subKeys are the settings keys of the subscription slots shown in the panel.
@@ -66,7 +75,7 @@ type subWatch struct {
 	histPath string
 	url      string
 	cur      subWindowView
-	hosts    map[string]*hostStat
+	configs  map[string]map[string]*hostStat // name -> lower(host) -> stat
 	history  []subWindowView
 	client   *http.Client
 }
@@ -100,21 +109,39 @@ func maskSub(raw string) string {
 // startWindow must be called with mu held (or before the watch is shared).
 func (w *subWatch) startWindow(now time.Time) {
 	w.cur = subWindowView{Start: now, Sub: maskSub(w.url)}
-	w.hosts = map[string]*hostStat{}
+	w.configs = map[string]map[string]*hostStat{}
 }
 
 func (w *subWatch) view() subWindowView {
 	v := w.cur
-	v.Hosts = make([]hostStat, 0, len(w.hosts))
-	for _, h := range w.hosts {
-		v.Hosts = append(v.Hosts, hostStat{h.Host, h.Count, append([]string(nil), h.Names...)})
-	}
-	sort.Slice(v.Hosts, func(i, j int) bool {
-		if v.Hosts[i].Count != v.Hosts[j].Count {
-			return v.Hosts[i].Count > v.Hosts[j].Count
+	v.Configs = make([]configStat, 0, len(w.configs))
+	distinct := map[string]bool{}
+	for name, hosts := range w.configs {
+		c := configStat{Name: name}
+		for key, h := range hosts {
+			distinct[key] = true
+			c.Count += h.Count
+			c.Hosts = append(c.Hosts, *h)
 		}
-		return v.Hosts[i].Host < v.Hosts[j].Host
+		sort.Slice(c.Hosts, func(i, j int) bool {
+			if c.Hosts[i].Count != c.Hosts[j].Count {
+				return c.Hosts[i].Count > c.Hosts[j].Count
+			}
+			return c.Hosts[i].Host < c.Hosts[j].Host
+		})
+		if len(c.Hosts) > showHosts {
+			c.More = len(c.Hosts) - showHosts
+			c.Hosts = c.Hosts[:showHosts]
+		}
+		v.Configs = append(v.Configs, c)
+	}
+	sort.Slice(v.Configs, func(i, j int) bool {
+		if v.Configs[i].Count != v.Configs[j].Count {
+			return v.Configs[i].Count > v.Configs[j].Count
+		}
+		return v.Configs[i].Name < v.Configs[j].Name
 	})
+	v.HostCount = len(distinct)
 	return v
 }
 
@@ -157,26 +184,19 @@ func (w *subWatch) add(now time.Time, configs []subConfig, err error) {
 	w.cur.LastConfigs = n
 	w.cur.LastErr = ""
 	for _, c := range configs {
+		hosts := w.configs[c.Name]
+		if hosts == nil {
+			hosts = map[string]*hostStat{}
+			w.configs[c.Name] = hosts
+		}
 		key := strings.ToLower(c.Host)
-		h := w.hosts[key]
+		h := hosts[key]
 		if h == nil {
 			h = &hostStat{Host: c.Host}
-			w.hosts[key] = h
+			hosts[key] = h
 		}
 		h.Count++
-		if c.Name != "" && len(h.Names) < 5 && !contains(h.Names, c.Name) {
-			h.Names = append(h.Names, c.Name)
-		}
 	}
-}
-
-func contains(list []string, s string) bool {
-	for _, x := range list {
-		if x == s {
-			return true
-		}
-	}
-	return false
 }
 
 // setURL switches (or turns off, with "") the subscription: the running

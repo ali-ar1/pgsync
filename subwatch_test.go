@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -46,20 +47,28 @@ func TestSubWindowCountsRollsOverAndSwitches(t *testing.T) {
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	w := newSubWatch(envPath, 1, "https://p.example/sub/aaaaaaaaaa", t0)
 
-	w.add(t0.Add(5*time.Second), []subConfig{{"h1", "A"}, {"h1", "B"}, {"h2", "C"}}, nil)
+	w.add(t0.Add(5*time.Second), []subConfig{{"h1", "A"}, {"h1", "B"}, {"h2", "A"}}, nil)
 	w.add(t0.Add(10*time.Second), []subConfig{{"H1", "A"}}, nil) // fewer configs, same host
 	w.add(t0.Add(15*time.Second), nil, errors.New("timeout"))
 	s := w.snapshot(t0.Add(20 * time.Second))
-	if s.Cur.Fetches != 2 || s.Cur.Failed != 1 || s.Cur.MinConfigs != 1 || s.Cur.MaxConfigs != 3 || len(s.Cur.Hosts) != 2 {
+	if s.Cur.Fetches != 2 || s.Cur.Failed != 1 || s.Cur.MinConfigs != 1 || s.Cur.MaxConfigs != 3 || s.Cur.HostCount != 2 || len(s.Cur.Configs) != 2 {
 		t.Fatalf("window: %+v", s.Cur)
 	}
-	if h := s.Cur.Hosts[0]; h.Host != "h1" || h.Count != 3 || strings.Join(h.Names, ",") != "A,B" {
-		t.Fatalf("top host: %+v", h)
+	if c := s.Cur.Configs[0]; c.Name != "A" || c.Count != 3 || len(c.Hosts) != 2 || c.Hosts[0] != (hostStat{"h1", 2}) || c.Hosts[1] != (hostStat{"h2", 1}) {
+		t.Fatalf("config A: %+v", c)
+	}
+	for i := 0; i < showHosts+3; i++ {
+		w.add(t0.Add(20*time.Second), []subConfig{{fmt.Sprintf("x%d", i), "many"}}, nil)
+	}
+	for _, c := range w.snapshot(t0.Add(25 * time.Second)).Cur.Configs {
+		if c.Name == "many" && (len(c.Hosts) != showHosts || c.More != 3) {
+			t.Fatalf("host cap: %+v", c)
+		}
 	}
 
 	w.add(t0.Add(subWindow+time.Second), []subConfig{{"h9", "Z"}}, nil) // new window
 	s = w.snapshot(t0.Add(subWindow + 2*time.Second))
-	if len(s.History) != 1 || s.History[0].Hosts[0].Count != 3 || len(s.Cur.Hosts) != 1 || s.Cur.Hosts[0].Host != "h9" {
+	if len(s.History) != 1 || len(s.History[0].Configs) != 3 || len(s.Cur.Configs) != 1 || s.Cur.Configs[0].Hosts[0].Host != "h9" {
 		t.Fatalf("rollover: history=%+v cur=%+v", s.History, s.Cur)
 	}
 
