@@ -58,6 +58,8 @@ const (
 	keySubURL      = "SUB_URL"
 	keySubURL2     = "SUB_URL_2"
 	keySubURL3     = "SUB_URL_3"
+	keyAutoReplace = "AUTO_REPLACE"
+	keyAutoMap     = "AUTO_REPLACE_MAP" // rebeccaHostID:configNumber,...
 
 	defaultPanelURL   = "https://osirus.videobazi.com"
 	rebeccaEnvFile    = "/opt/rebecca/.env"
@@ -73,7 +75,7 @@ var envOrder = []string{
 	keyRebHost, keyRebPort, keyRebName, keyRebUser, keyRebPass,
 	keyInterval, keyLimitGB, keyResetGB, keyConcurrency,
 	keyWebPort, keyWebCert, keyWebKey, keyWebUser, keyWebPass,
-	keySubURL, keySubURL2, keySubURL3,
+	keySubURL, keySubURL2, keySubURL3, keyAutoReplace, keyAutoMap,
 }
 
 func defaultEnvPath() string {
@@ -446,6 +448,12 @@ func run(ctx context.Context, envPath string, mode string) error {
 			}
 		}()
 		go mon.keepSaved(ctx, statePath)
+		mon.auto = newAutoReplace(envPath, v, &rebeccaHosts{db: rebeccaDB}, mon.logf)
+		mon.sub.onClose = func(w subWindowView) {
+			applyCtx, cancel := context.WithTimeout(ctx, time.Minute)
+			defer cancel()
+			mon.auto.apply(applyCtx, w)
+		}
 		go mon.sub.loop(ctx, mon.logf)
 		if v[keyWebPort] != "" {
 			go mon.serveWeb(ctx, v)

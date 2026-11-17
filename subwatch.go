@@ -100,6 +100,7 @@ type subWatch struct {
 	configs  map[int]*configAgg
 	history  []subWindowView // newest last
 	client   *http.Client
+	onClose  func(subWindowView) // called (in its own goroutine) when a full window ends
 }
 
 func newSubWatch(envPath string, urls [subSlots]string, now time.Time) *subWatch {
@@ -187,8 +188,8 @@ func (w *subWatch) view() subWindowView {
 	return v
 }
 
-// closeWindow archives the current window if it saw any fetch.
-func (w *subWatch) closeWindow(now time.Time) {
+// closeWindow archives the current window if it saw any fetch, and returns it.
+func (w *subWatch) closeWindow(now time.Time) (closed subWindowView, ok bool) {
 	seen := false
 	for _, s := range w.cur.Sources {
 		seen = seen || s.Fetches+s.Failed > 0
@@ -206,8 +207,10 @@ func (w *subWatch) closeWindow(now time.Time) {
 		if data, err := json.Marshal(w.history); err == nil {
 			_ = writeFileAtomic(w.histPath, data)
 		}
+		closed, ok = v, true
 	}
 	w.startWindow(now)
+	return closed, ok
 }
 
 // add records the results of one round of fetches (nil for a slot that is off).
@@ -215,7 +218,11 @@ func (w *subWatch) add(now time.Time, results [subSlots]*fetchResult) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if now.Sub(w.cur.Start) >= subWindow {
-		w.closeWindow(now)
+		// Only a full 15-minute window goes to onClose, not one cut short by a
+		// subscription change or a restart.
+		if closed, ok := w.closeWindow(now); ok && w.onClose != nil {
+			go w.onClose(closed)
+		}
 	}
 	for slot, r := range results {
 		if r == nil {
@@ -281,16 +288,11 @@ func (w *subWatch) setURLs(urls [subSlots]string, now time.Time) (bool, error) {
 	if same {
 		return false, nil
 	}
-	envMu.Lock()
-	v, err := syncer.ReadEnvFile(w.envPath)
-	if err == nil {
-		for i, key := range subKeys {
-			v[key] = urls[i]
-		}
-		err = os.WriteFile(w.envPath, []byte(syncer.FormatEnv(v, envOrder)), 0o600)
+	set := map[string]string{}
+	for i, key := range subKeys {
+		set[key] = urls[i]
 	}
-	envMu.Unlock()
-	if err != nil {
+	if err := updateEnv(w.envPath, set); err != nil {
 		return false, err
 	}
 	w.mu.Lock()
@@ -432,6 +434,20 @@ func (w *subWatch) loopSlot(ctx context.Context, slot int, logf func(string, ...
 		case <-ticker.C:
 		}
 	}
+}
+
+// updateEnv sets keys in the settings file, keeping every other line.
+func updateEnv(path string, set map[string]string) error {
+	envMu.Lock()
+	defer envMu.Unlock()
+	v, err := syncer.ReadEnvFile(path)
+	if err != nil {
+		return err
+	}
+	for key, value := range set {
+		v[key] = value
+	}
+	return os.WriteFile(path, []byte(syncer.FormatEnv(v, envOrder)), 0o600)
 }
 
 func writeFileAtomic(path string, data []byte) error {

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,7 +30,8 @@ type monitor struct {
 	logs    []logLine     // newest last
 	total   syncer.Stats  // sums since start
 	ok, bad int
-	sub     *subWatch // nil outside "run"
+	sub     *subWatch    // nil outside "run"
+	auto    *autoReplace // nil outside "run"
 }
 
 // panelState is what save writes and load reads back.
@@ -170,6 +172,7 @@ type snapshot struct {
 	Logs    []logLine     // newest first
 	Now     time.Time
 	Sub     *subSnapshot
+	Auto    *autoView
 }
 
 func (m *monitor) snapshot() snapshot {
@@ -191,7 +194,26 @@ func (m *monitor) snapshot() snapshot {
 		sub := m.sub.snapshot(s.Now)
 		s.Sub = &sub
 	}
+	if m.auto != nil {
+		auto := m.auto.snapshot()
+		s.Auto = &auto
+	}
 	return s
+}
+
+// autoPage is the automatic replacement settings page.
+type autoPage struct {
+	Enabled bool
+	Err     string
+	Hosts   []autoRow
+	Configs []configStat // the configs of the current window, as a reference
+}
+
+type autoRow struct {
+	ID      int64
+	Remark  string
+	Current string
+	Config  int // 0 = not mapped
 }
 
 func basicAuth(user, pass string, next http.Handler) http.Handler {
@@ -229,6 +251,69 @@ func (m *monitor) handler(user, pass string) http.Handler {
 	mux.HandleFunc("GET /api/stats", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(m.snapshot())
+	})
+	mux.HandleFunc("GET /auto", func(w http.ResponseWriter, r *http.Request) {
+		if m.auto == nil {
+			http.Error(w, "automatic replacement is not running", http.StatusServiceUnavailable)
+			return
+		}
+		page := autoPage{}
+		view := m.auto.snapshot()
+		page.Enabled = view.Enabled
+		m.auto.mu.Lock()
+		mapping := m.auto.mapping
+		m.auto.mu.Unlock()
+		hosts, err := m.auto.store.ActiveHosts(r.Context())
+		if err != nil {
+			page.Err = err.Error()
+		}
+		for _, h := range hosts {
+			page.Hosts = append(page.Hosts, autoRow{ID: h.ID, Remark: h.Remark, Current: strings.Join(h.Hosts, ","), Config: mapping[h.ID]})
+		}
+		if m.sub != nil {
+			page.Configs = m.sub.snapshot(time.Now()).Cur.Configs
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = autoTemplate.Execute(w, page)
+	})
+	mux.HandleFunc("POST /auto", func(w http.ResponseWriter, r *http.Request) {
+		if !sameOrigin(w, r) {
+			return
+		}
+		if m.auto == nil {
+			http.Error(w, "automatic replacement is not running", http.StatusServiceUnavailable)
+			return
+		}
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mapping := map[int64]int{}
+		for key, values := range r.PostForm {
+			idText, ok := strings.CutPrefix(key, "map")
+			value := strings.TrimSpace(strings.Join(values, ""))
+			if !ok || value == "" {
+				continue
+			}
+			id, err1 := strconv.ParseInt(idText, 10, 64)
+			config, err2 := strconv.Atoi(value)
+			if err1 != nil || err2 != nil || id <= 0 || config < 1 {
+				http.Error(w, fmt.Sprintf("bad config number %q for host %s", value, idText), http.StatusBadRequest)
+				return
+			}
+			mapping[id] = config
+		}
+		enabled := r.PostFormValue("enabled") == "1"
+		if err := m.auto.set(enabled, mapping); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		state := "off"
+		if enabled {
+			state = "on"
+		}
+		m.logf("automatic replacement %s, %d hosts mapped", state, len(mapping))
+		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
 	mux.HandleFunc("GET /sub", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -368,6 +453,15 @@ tr.err td{background:#fdecea}
 {{end}}
 {{end}}
 
+{{with .Auto}}
+<h2>Automatic replacement · {{if .Enabled}}<span class="good">on</span>{{else}}off{{end}} · {{.Mapped}} hosts mapped · <a href="/auto">settings</a></h2>
+{{if .Results}}<p><small>Last check {{clock .Last}} · window {{.Window}}</small></p>
+<table><tr><th>Rebecca host</th><th>Config #</th><th>Result</th><th>Hosts now</th></tr>
+{{range .Results}}<tr{{if not (or (eq .Status "ok") (eq .Status "replaced"))}} class="err"{{end}}><td>{{if .HostID}}{{.HostID}} · {{.Remark}}{{end}}</td><td>{{if .Config}}{{.Config}}{{end}}</td><td>{{if eq .Status "replaced"}}<b>replaced</b>{{else}}{{.Status}}{{end}}</td><td><small>{{.Hosts}}</small></td></tr>
+{{end}}</table>
+{{else if .Enabled}}<p>Waiting for the current 15-minute window to end.</p>{{end}}
+{{end}}
+
 <h2>Recent cycles</h2>
 <table><tr><th>Time</th><th>Duration</th><th>Rebecca</th><th>Panel</th><th>Created</th><th>Adopted</th><th>Updated</th><th>Disabled</th><th>Resets</th><th>Usage</th><th>Errors</th><th>Result</th></tr>
 {{range .Cycles}}<tr{{if or .Err .Stats.Errors}} class="err"{{end}}><td>{{clock .At}}</td><td>{{ms .Stats.Duration}}</td><td>{{.Stats.RebeccaUsers}}</td><td>{{.Stats.PanelUsers}}</td><td>{{.Stats.Created}}</td><td>{{.Stats.Adopted}}</td><td>{{.Stats.Modified}}</td><td>{{.Stats.Disabled}}</td><td>{{.Stats.Resets}}</td><td>{{.Stats.UsageUsers}} / {{gb .Stats.UsageBytes}}</td><td>{{.Stats.Errors}}</td><td>{{if .Err}}<span class="bad">{{.Err}}</span>{{else}}ok{{end}}</td></tr>
@@ -418,6 +512,46 @@ setInterval(async () => {
 {{define "hosts"}}<table><tr><th>#</th><th>Config names</th><th>Total</th><th>Hosts (count)</th></tr>
 {{range .}}<tr><td>{{.Index}}</td><td>{{range .Names}}<div>{{.}}</div>{{end}}</td><td>{{.Count}}</td><td>{{if .Copy}}<button type="button" class="copy" data-copy="{{.Copy}}">Copy</button>{{end}}{{range .Hosts}}<div>{{.Host}} <b>×{{.Count}}</b></div>{{end}}{{if .More}}<div><small>+{{.More}} more</small></div>{{end}}</td></tr>
 {{else}}<tr><td colspan="4">nothing yet</td></tr>{{end}}</table>{{end}}`))
+
+var autoTemplate = template.Must(template.New("auto").Parse(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>pgsync · automatic replacement</title>
+<style>body{font:14px system-ui,sans-serif;max-width:1000px;margin:30px auto;padding:0 20px}
+table{width:100%;border-collapse:collapse}th,td{padding:6px 8px;border-bottom:1px solid #eee;text-align:left;vertical-align:top}
+input[type=number]{width:70px;padding:4px}button{font:inherit;padding:4px 10px;cursor:pointer}.bad{color:#c62828}small{color:#555;word-break:break-all}</style>
+</head><body>
+<h2>Automatic replacement</h2>
+<p>When a 15-minute window ends, every Rebecca host below that has a config number gets the hosts that config used in the window. If even one host differs, Rebecca's list is replaced; if they match, nothing changes. A config with no hosts in a window never empties a Rebecca host.</p>
+{{if .Err}}<p class="bad"><b>Could not read Rebecca hosts:</b> {{.Err}}</p>{{end}}
+<form method="post" action="/auto">
+<p><label><input type="checkbox" name="enabled" value="1"{{if .Enabled}} checked{{end}}> <b>Automatic replacement on</b></label></p>
+<table><tr><th>ID</th><th>Rebecca host (active)</th><th>Host values now</th><th>Config #</th></tr>
+{{range .Hosts}}<tr><td>{{.ID}}</td><td>{{.Remark}}</td><td><small>{{.Current}}</small></td><td>
+<button type="button" class="add"{{if .Config}} hidden{{end}}>+</button>
+<span class="pick"{{if not .Config}} hidden{{end}}><input type="number" min="1" name="map{{.ID}}" value="{{if .Config}}{{.Config}}{{end}}"> <button type="button" class="rm" title="remove">×</button></span>
+</td></tr>
+{{else}}<tr><td colspan="4">no active hosts</td></tr>{{end}}</table>
+<p><button type="submit">Save</button> &nbsp;<a href="/">back</a></p>
+</form>
+{{if .Configs}}<h3>Config numbers (current window)</h3>
+<table><tr><th>#</th><th>Names</th><th>Hosts so far</th></tr>
+{{range .Configs}}<tr><td>{{.Index}}</td><td>{{range .Names}}<div>{{.}}</div>{{end}}</td><td><small>{{.Copy}}</small></td></tr>{{end}}</table>{{end}}
+<script>
+document.addEventListener("click", (e) => {
+  const cell = e.target.closest("td");
+  if (!cell) return;
+  if (e.target.matches("button.add")) {
+    e.target.hidden = true;
+    cell.querySelector(".pick").hidden = false;
+    cell.querySelector("input").focus();
+  } else if (e.target.matches("button.rm")) {
+    cell.querySelector("input").value = "";
+    cell.querySelector(".pick").hidden = true;
+    cell.querySelector("button.add").hidden = false;
+  }
+});
+</script>
+</body></html>`))
 
 var subFormTemplate = template.Must(template.New("sub").Funcs(template.FuncMap{"inc": func(i int) int { return i + 1 }}).Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
