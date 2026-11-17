@@ -439,7 +439,8 @@ tr.err td{background:#fdecea}
 <h2>Subscription hosts · window {{clock .Cur.Start}} (ends in {{.EndsIn}}) · <a href="/sub">change subscriptions</a></h2>
 {{if .On}}
 {{template "sources" .Cur}}
-{{template "hosts" .Cur.Configs}}
+<details><summary><b>Show live hosts (current window)</b></summary>
+{{template "hosts" .Cur.Configs}}</details>
 {{else}}<p>Off. <a href="/sub">Set subscriptions</a> to start counting hosts.</p>{{end}}
 {{with .Prev}}
 <h2>Previous window · {{clock .Start}} → {{clock .End}}</h2>

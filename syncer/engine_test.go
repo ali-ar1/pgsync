@@ -570,3 +570,37 @@ func TestConflictAdoptsSameUUIDUserMissingFromList(t *testing.T) {
 		t.Fatalf("stats=%+v state=%+v", stats, e.state.rows[1])
 	}
 }
+
+func TestSafeUsername(t *testing.T) {
+	for in, want := range map[string]string{
+		"Sima..n":   "Sima.n_r7",
+		"ali":       "ali_r7",
+		"علی..x":    "_x_r7",
+		"a__b--":    "a_b_r7",
+		"...":       "u_r7",
+		"Ok.Name@1": "Ok.Name@1_r7",
+	} {
+		if got := safeUsername(in, 7); got != want {
+			t.Errorf("%q: got %q want %q", in, got, want)
+		}
+	}
+	if got := safeUsername(strings.Repeat("x", 200), 12345); len(got) != 128 || !strings.HasSuffix(got, "_r12345") {
+		t.Errorf("long name: %q (%d)", got, len(got))
+	}
+}
+
+func TestInvalidUsernameUsesSafeName(t *testing.T) {
+	odd := alice()
+	odd.Username = "Sima..n"
+	e := newEnv(t, odd)
+	e.panel.rejectRaw["Sima..n"] = true
+	e.panel.rejectRaw["aSima..na"] = true
+	stats := e.run(t)
+	if stats.Created != 1 || stats.Errors != 0 || e.panel.byName("Sima.n_r1") == nil {
+		t.Fatalf("stats=%+v creates=%+v", stats, e.panel.creates)
+	}
+	e.panel.creates = nil
+	if stats := e.run(t); stats.Created != 0 || stats.Errors != 0 || len(e.panel.creates) != 0 {
+		t.Fatalf("second run created again: %+v %+v", stats, e.panel.creates)
+	}
+}

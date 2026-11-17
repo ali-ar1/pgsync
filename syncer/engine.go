@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // Options tunes the engine.
@@ -47,11 +48,41 @@ func (e *Engine) now() time.Time {
 	return time.Now()
 }
 
-// PanelUsernames returns the names tried for a Rebecca user, in order:
-// the Rebecca username, then the same name wrapped in "a...a".
-func PanelUsernames(rebeccaUsername string) []string {
-	name := strings.TrimSpace(rebeccaUsername)
-	return []string{name, "a" + name + "a"}
+// PanelUsernames returns the names tried for a Rebecca user, in order: the
+// Rebecca username, the same name wrapped in "a...a", and a name cleaned to
+// PasarGuard's rules with the Rebecca id appended. Only pgsync creates the
+// last two, so a user found under them is ours.
+func PanelUsernames(rb RebeccaUser) []string {
+	name := strings.TrimSpace(rb.Username)
+	return []string{name, "a" + name + "a", safeUsername(name, rb.ID)}
+}
+
+// safeUsername makes a name PasarGuard accepts: only a-z A-Z 0-9 - _ @ .,
+// no two special characters in a row, at most 128 characters.
+func safeUsername(name string, id int64) string {
+	const special = "-_@."
+	var b strings.Builder
+	lastSpecial := false
+	for _, r := range name {
+		isSpecial := strings.ContainsRune(special, r)
+		if !isSpecial && !(r < 128 && (unicode.IsLetter(r) || unicode.IsDigit(r))) {
+			r, isSpecial = '_', true
+		}
+		if isSpecial && lastSpecial {
+			continue
+		}
+		lastSpecial = isSpecial
+		b.WriteRune(r)
+	}
+	suffix := fmt.Sprintf("_r%d", id)
+	base := strings.TrimRight(b.String(), special)
+	if len(base) > 128-len(suffix) {
+		base = strings.TrimRight(base[:128-len(suffix)], special)
+	}
+	if base == "" {
+		base = "u"
+	}
+	return base + suffix
 }
 
 type task struct {
@@ -203,7 +234,7 @@ func (e *Engine) RunOnce(ctx context.Context) (Stats, error) {
 			// A revoke in Rebecca changes the UUID, so a name match is also enough
 			// for the "a<name>a" fallback (only pgsync creates those) and for the
 			// panel name our state already recorded for this user.
-			for i, name := range PanelUsernames(rb.Username) {
+			for i, name := range PanelUsernames(rb) {
 				candidate := byName[strings.ToLower(name)]
 				if candidate == nil || claimed[candidate.ID] {
 					continue
@@ -430,7 +461,7 @@ func (e *Engine) runTask(ctx context.Context, t *task) {
 	if t.create {
 		var lastErr error
 		var adopted *PanelUser
-		for i, name := range PanelUsernames(t.rb.Username) {
+		for i, name := range PanelUsernames(t.rb) {
 			in := t.desired
 			in.Username = name
 			created, err := e.Panel.CreateUser(ctx, in)

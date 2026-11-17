@@ -31,7 +31,7 @@ const (
 	subEvery    = 50 * time.Second // subscription 1; each next one subStep later
 	subStep     = 10 * time.Second
 	subWindow   = 15 * time.Minute
-	keepWindows = 200 // about two days
+	keepWindows = 50 // 12.5 hours; the oldest is dropped when the 51st closes
 	maxSubBody  = 5 << 20
 	showHosts   = 15 // hosts listed per config in the panel
 )
