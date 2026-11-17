@@ -233,20 +233,26 @@ func (r *rebeccaHosts) ActiveHosts(ctx context.Context) ([]rebHost, error) {
 	return out, rows.Err()
 }
 
-// SetHosts stores the first host in host and the rest in host_options, the
-// way Rebecca's own panel saves a rotation list.
+// SetHosts stores every host in host as one comma list and clears
+// host_options, the way Rebecca's own panel saves them, then reads the row
+// back to confirm the change stuck.
 func (r *rebeccaHosts) SetHosts(ctx context.Context, id int64, hosts []string) error {
+	list := strings.Join(hosts, ",")
+	query := "UPDATE hosts SET host = ?, host_options = NULL WHERE id = ?"
 	if r.noOptions {
-		_, err := r.db.ExecContext(ctx, "UPDATE hosts SET host = ? WHERE id = ?", strings.Join(hosts, ","), id)
+		query = "UPDATE hosts SET host = ? WHERE id = ?"
+	}
+	if _, err := r.db.ExecContext(ctx, query, list, id); err != nil {
 		return err
 	}
-	var options any
-	if len(hosts) > 1 {
-		raw, _ := json.Marshal(hosts[1:])
-		options = string(raw)
+	var stored string
+	if err := r.db.QueryRowContext(ctx, "SELECT COALESCE(host, '') FROM hosts WHERE id = ?", id).Scan(&stored); err != nil {
+		return fmt.Errorf("read back: %w", err)
 	}
-	_, err := r.db.ExecContext(ctx, "UPDATE hosts SET host = ?, host_options = ? WHERE id = ?", hosts[0], options, id)
-	return err
+	if !sameHostSet(splitHosts(stored), hosts) {
+		return fmt.Errorf("write did not stick: Rebecca has %q", stored)
+	}
+	return nil
 }
 
 func splitHosts(s string) []string {
