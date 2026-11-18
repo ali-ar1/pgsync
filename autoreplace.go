@@ -13,7 +13,7 @@ import (
 )
 
 // Automatic replacement: each Rebecca host can be tied to a config number of
-// the subscription monitor. When a full 15-minute window ends, the Host
+// the subscription monitor. When a full 5-minute window ends, the Host
 // values of that Rebecca host are compared with the hosts the config used in
 // the window; if the two sets differ at all, Rebecca's are replaced. Rebecca
 // reads hosts from its database for every subscription, so no restart is

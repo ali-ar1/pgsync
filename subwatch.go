@@ -28,10 +28,10 @@ import (
 // Closed windows are kept in a JSON file.
 const (
 	subSlots    = 3
-	subEvery    = 50 * time.Second // subscription 1; each next one subStep later
+	subEvery    = 40 * time.Second // subscription 1; each next one subStep later
 	subStep     = 10 * time.Second
-	subWindow   = 15 * time.Minute
-	keepWindows = 50 // 12.5 hours; the oldest is dropped when the 51st closes
+	subWindow   = 5 * time.Minute
+	keepWindows = 50 // about 4 hours; the oldest is dropped when the 51st closes
 	maxSubBody  = 5 << 20
 	showHosts   = 15 // hosts listed per config in the panel
 )
@@ -70,7 +70,7 @@ type subSource struct {
 	LastErr     string `json:",omitempty"`
 }
 
-// subWindowView is one 15-minute window, ready to show.
+// subWindowView is one 5-minute window, ready to show.
 type subWindowView struct {
 	Start, End time.Time
 	Sources    [subSlots]subSource
@@ -218,7 +218,7 @@ func (w *subWatch) add(now time.Time, results [subSlots]*fetchResult) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if now.Sub(w.cur.Start) >= subWindow {
-		// Only a full 15-minute window goes to onClose, not one cut short by a
+		// Only a full window goes to onClose, not one cut short by a
 		// subscription change or a restart.
 		if closed, ok := w.closeWindow(now); ok && w.onClose != nil {
 			go w.onClose(closed)
@@ -396,7 +396,7 @@ func (w *subWatch) loop(ctx context.Context, logf func(string, ...any)) {
 	wg.Wait()
 }
 
-// subInterval is how often a slot is fetched: 50s, 60s, 70s, so the three
+// subInterval is how often a slot is fetched: 40s, 50s, 60s, so the three
 // subscriptions are not fetched at the same moment.
 func subInterval(slot int) time.Duration { return subEvery + time.Duration(slot)*subStep }
 

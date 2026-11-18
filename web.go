@@ -460,7 +460,7 @@ tr.err td{background:#fdecea}
 <table><tr><th>Rebecca host</th><th>Config #</th><th>Result</th><th>Hosts now</th></tr>
 {{range .Results}}<tr{{if not (or (eq .Status "ok") (eq .Status "replaced"))}} class="err"{{end}}><td>{{if .HostID}}{{.HostID}} · {{.Remark}}{{end}}</td><td>{{if .Config}}{{.Config}}{{end}}</td><td>{{if eq .Status "replaced"}}<b>replaced</b>{{else}}{{.Status}}{{end}}</td><td><small>{{.Hosts}}</small></td></tr>
 {{end}}</table>
-{{else if .Enabled}}<p>Waiting for the current 15-minute window to end.</p>{{end}}
+{{else if .Enabled}}<p>Waiting for the current 5-minute window to end.</p>{{end}}
 {{end}}
 
 <h2>Recent cycles</h2>
@@ -522,7 +522,7 @@ table{width:100%;border-collapse:collapse}th,td{padding:6px 8px;border-bottom:1p
 input[type=number]{width:70px;padding:4px}button{font:inherit;padding:4px 10px;cursor:pointer}.bad{color:#c62828}small{color:#555;word-break:break-all}</style>
 </head><body>
 <h2>Automatic replacement</h2>
-<p>When a 15-minute window ends, every Rebecca host below that has a config number gets the hosts that config used in the window. If even one host differs, Rebecca's list is replaced; if they match, nothing changes. A config with no hosts in a window never empties a Rebecca host.</p>
+<p>When a 5-minute window ends, every Rebecca host below that has a config number gets the hosts that config used in the window. If even one host differs, Rebecca's list is replaced; if they match, nothing changes. A config with no hosts in a window never empties a Rebecca host.</p>
 {{if .Err}}<p class="bad"><b>Could not read Rebecca hosts:</b> {{.Err}}</p>{{end}}
 <form method="post" action="/auto">
 <p><label><input type="checkbox" name="enabled" value="1"{{if .Enabled}} checked{{end}}> <b>Automatic replacement on</b></label></p>
@@ -560,7 +560,7 @@ var subFormTemplate = template.Must(template.New("sub").Funcs(template.FuncMap{"
 <style>body{font:14px system-ui,sans-serif;max-width:700px;margin:40px auto;padding:0 20px}input{width:100%;padding:8px;font:inherit;box-sizing:border-box}button{margin-top:10px;padding:8px 16px;font:inherit}</style>
 </head><body>
 <h2>Subscriptions to monitor</h2>
-<p>Subscription 1 is fetched every 50 seconds, 2 every 60 and 3 every 70; config hosts of all of them are counted together per 15-minute window. Changing any closes the current window (kept in history) and starts a new one. Leave a field empty to turn it off.</p>
+<p>Subscription 1 is fetched every 40 seconds, 2 every 50 and 3 every 60; config hosts of all of them are counted together per 5-minute window. Changing any closes the current window (kept in history) and starts a new one. Leave a field empty to turn it off.</p>
 <form method="post" action="/sub">
 {{with .Sub}}{{range $i, $u := .URLs}}<p><label for="url{{inc $i}}">Subscription {{inc $i}}</label>
 <input id="url{{inc $i}}" name="url{{inc $i}}" type="url" value="{{$u}}" placeholder="https://panel.example/sub/..."></p>
