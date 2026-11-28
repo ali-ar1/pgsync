@@ -13,7 +13,7 @@ import (
 )
 
 // Automatic replacement: each Rebecca host can be tied to a config number of
-// the subscription monitor. When a full 5-minute window ends, the Host
+// the subscription monitor. When a full 8-minute window ends, the Host
 // values of that Rebecca host are compared with the hosts the config used in
 // the window; if the two sets differ at all, Rebecca's are replaced. Rebecca
 // reads hosts from its database for every subscription, so no restart is
@@ -164,9 +164,8 @@ func (a *autoReplace) apply(ctx context.Context, w subWindowView) {
 				a.logf("automatic replacement: host %d (%s) update failed: %v", id, h.Remark, setErr)
 				break
 			}
-			r.Status = "replaced"
+			r.Status = "replaced" // shown in the results table; the log only gets errors
 			r.Hosts = strings.Join(want, ",")
-			a.logf("automatic replacement: host %d (%s) set to config #%d hosts: %s", id, h.Remark, r.Config, r.Hosts)
 		}
 		results = append(results, r)
 	}

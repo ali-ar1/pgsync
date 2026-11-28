@@ -67,6 +67,9 @@ func TestAutoReplaceApply(t *testing.T) {
 	if len(store.sets) != 1 || strings.Join(store.hosts[2].Hosts, ",") != "a.example,b.example,c.example" || store.hosts[3].Hosts[0] != "keep.example" {
 		t.Fatalf("sets=%v hosts=%+v", store.sets, store.hosts)
 	}
+	if len(logged) != 0 {
+		t.Fatalf("a successful replacement was logged: %v", logged)
+	}
 
 	a.enabled = false
 	store.sets = nil

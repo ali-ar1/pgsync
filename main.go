@@ -58,6 +58,7 @@ const (
 	keySubURL      = "SUB_URL"
 	keySubURL2     = "SUB_URL_2"
 	keySubURL3     = "SUB_URL_3"
+	keySubURL4     = "SUB_URL_4"
 	keyAutoReplace = "AUTO_REPLACE"
 	keyAutoMap     = "AUTO_REPLACE_MAP" // rebeccaHostID:configNumber,...
 
@@ -75,7 +76,7 @@ var envOrder = []string{
 	keyRebHost, keyRebPort, keyRebName, keyRebUser, keyRebPass,
 	keyInterval, keyLimitGB, keyResetGB, keyConcurrency,
 	keyWebPort, keyWebCert, keyWebKey, keyWebUser, keyWebPass,
-	keySubURL, keySubURL2, keySubURL3, keyAutoReplace, keyAutoMap,
+	keySubURL, keySubURL2, keySubURL3, keySubURL4, keyAutoReplace, keyAutoMap,
 }
 
 func defaultEnvPath() string {

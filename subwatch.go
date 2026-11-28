@@ -27,17 +27,17 @@ import (
 // (names carry per-user text such as the remaining volume).
 // Closed windows are kept in a JSON file.
 const (
-	subSlots    = 3
-	subEvery    = 40 * time.Second // subscription 1; each next one subStep later
+	subSlots    = 4
+	subEvery    = 20 * time.Second // subscription 1; each next one subStep later
 	subStep     = 10 * time.Second
-	subWindow   = 5 * time.Minute
-	keepWindows = 50 // about 4 hours; the oldest is dropped when the 51st closes
+	subWindow   = 8 * time.Minute
+	keepWindows = 50 // about 6.5 hours; the oldest is dropped when the 51st closes
 	maxSubBody  = 5 << 20
-	showHosts   = 15 // hosts listed per config in the panel
+	showHosts   = 40 // hosts listed per config in the panel
 )
 
 // subKeys are the settings keys of the subscription slots.
-var subKeys = [subSlots]string{keySubURL, keySubURL2, keySubURL3}
+var subKeys = [subSlots]string{keySubURL, keySubURL2, keySubURL3, keySubURL4}
 
 // envMu serialises read-modify-write of the settings file.
 var envMu sync.Mutex
@@ -70,7 +70,7 @@ type subSource struct {
 	LastErr     string `json:",omitempty"`
 }
 
-// subWindowView is one 5-minute window, ready to show.
+// subWindowView is one 8-minute window, ready to show.
 type subWindowView struct {
 	Start, End time.Time
 	Sources    [subSlots]subSource
@@ -396,7 +396,7 @@ func (w *subWatch) loop(ctx context.Context, logf func(string, ...any)) {
 	wg.Wait()
 }
 
-// subInterval is how often a slot is fetched: 40s, 50s, 60s, so the three
+// subInterval is how often a slot is fetched: 20s, 30s, 40s, 50s, so the
 // subscriptions are not fetched at the same moment.
 func subInterval(slot int) time.Duration { return subEvery + time.Duration(slot)*subStep }
 

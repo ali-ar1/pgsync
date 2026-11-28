@@ -214,7 +214,7 @@ func TestOldFormatHistoryIsDropped(t *testing.T) {
 }
 
 func TestSubIntervals(t *testing.T) {
-	if subInterval(0) != 40*time.Second || subInterval(1) != 50*time.Second || subInterval(2) != 60*time.Second {
+	if subInterval(0) != 20*time.Second || subInterval(1) != 30*time.Second || subInterval(2) != 40*time.Second || subInterval(3) != 50*time.Second {
 		t.Fatalf("intervals %v %v %v", subInterval(0), subInterval(1), subInterval(2))
 	}
 }
