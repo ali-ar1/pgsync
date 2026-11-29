@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -145,7 +146,186 @@ func (r RebeccaDB) addUsageOnce(ctx context.Context, add map[int64]int64) (map[i
 	if err != nil {
 		return nil, err
 	}
+	if err := chargeOwnersTx(ctx, tx, ids, add); err != nil {
+		return nil, fmt.Errorf("admin usage: %w", err)
+	}
 	return result, tx.Commit()
+}
+
+// Admin and service usage, done the way Rebecca's own usage recorder does it
+// (internal/app/nodecontroller/usage_repository.go persistUserUsage): only
+// active/on_hold users count; an admin is charged the usage times the
+// service's coefficient (or that admin's override on the service); the
+// service and the admin-service row get their own totals.
+
+type usageOwner struct{ admin, service sql.NullInt64 }
+
+// chargeOwners splits user usage into admin, service and admin-service totals.
+func chargeOwners(add map[int64]int64, owners map[int64]usageOwner, coef map[[2]int64]float64) (admins, services map[int64]int64, adminServices map[[2]int64]int64) {
+	admins, services, adminServices = map[int64]int64{}, map[int64]int64{}, map[[2]int64]int64{}
+	for id, value := range add {
+		owner, ok := owners[id]
+		if !ok || value <= 0 {
+			continue
+		}
+		charged := value
+		if owner.admin.Valid && owner.service.Valid {
+			pair := [2]int64{owner.admin.Int64, owner.service.Int64}
+			charged = scaleUsage(value, coef[pair])
+			adminServices[pair] += charged
+		}
+		if owner.admin.Valid {
+			admins[owner.admin.Int64] += charged
+		}
+		if owner.service.Valid {
+			services[owner.service.Int64] += value
+		}
+	}
+	return admins, services, adminServices
+}
+
+// scaleUsage matches Rebecca's scaleUserUsage: a missing or bad factor is 1.
+func scaleUsage(value int64, factor float64) int64 {
+	if factor <= 0 || math.IsNaN(factor) || math.IsInf(factor, 0) {
+		factor = 1
+	}
+	scaled := math.Round(float64(value) * factor)
+	if scaled >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	if scaled <= 0 {
+		return 0
+	}
+	return int64(scaled)
+}
+
+func idArgs(ids []int64) []any {
+	out := make([]any, len(ids))
+	for i, id := range ids {
+		out[i] = id
+	}
+	return out
+}
+
+func sortedKeys[K int64 | [2]int64](m map[K]int64, less func(a, b K) bool) []K {
+	keys := make([]K, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return less(keys[i], keys[j]) })
+	return keys
+}
+
+func chargeOwnersTx(ctx context.Context, tx *sql.Tx, ids []int64, add map[int64]int64) error {
+	load := func(withServices bool) (map[int64]usageOwner, error) {
+		service := "service_id"
+		if !withServices {
+			service = "NULL"
+		}
+		owners := map[int64]usageOwner{}
+		err := chunkIDs(ids, sqlChunk, func(chunk []int64) error {
+			rows, err := tx.QueryContext(ctx, "SELECT id, admin_id, "+service+" FROM users WHERE COALESCE(status, '') IN ('active', 'on_hold') AND id IN ("+placeholders(len(chunk))+")", idArgs(chunk)...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var id int64
+				var o usageOwner
+				if err := rows.Scan(&id, &o.admin, &o.service); err != nil {
+					return err
+				}
+				owners[id] = o
+			}
+			return rows.Err()
+		})
+		return owners, err
+	}
+	owners, err := load(true)
+	if err != nil && strings.Contains(err.Error(), "Error 1054") { // older Rebecca without services
+		owners, err = load(false)
+	}
+	if err != nil {
+		return err
+	}
+
+	coef := map[[2]int64]float64{}
+	serviceSet := map[int64]bool{}
+	for _, o := range owners {
+		if o.admin.Valid && o.service.Valid {
+			serviceSet[o.service.Int64] = true
+		}
+	}
+	if len(serviceSet) > 0 {
+		serviceIDs := make([]int64, 0, len(serviceSet))
+		for id := range serviceSet {
+			serviceIDs = append(serviceIDs, id)
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT s.id, COALESCE(s.usage_coefficient, 1), sa.admin_id, sa.usage_coefficient
+FROM services s LEFT JOIN service_admins sa ON sa.service_id = s.id
+WHERE s.id IN (`+placeholders(len(serviceIDs))+`)`, idArgs(serviceIDs)...)
+		if err != nil {
+			return err
+		}
+		defaults := map[int64]float64{}
+		overrides := map[[2]int64]float64{}
+		for rows.Next() {
+			var serviceID int64
+			var serviceDefault float64
+			var adminID sql.NullInt64
+			var override sql.NullFloat64
+			if err := rows.Scan(&serviceID, &serviceDefault, &adminID, &override); err != nil {
+				rows.Close()
+				return err
+			}
+			defaults[serviceID] = serviceDefault
+			if adminID.Valid && override.Valid {
+				overrides[[2]int64{adminID.Int64, serviceID}] = override.Float64
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, o := range owners {
+			if o.admin.Valid && o.service.Valid {
+				pair := [2]int64{o.admin.Int64, o.service.Int64}
+				if v, ok := overrides[pair]; ok {
+					coef[pair] = v
+				} else {
+					coef[pair] = defaults[o.service.Int64]
+				}
+			}
+		}
+	}
+
+	admins, services, adminServices := chargeOwners(add, owners, coef)
+	now := time.Now().UTC()
+	byID := func(a, b int64) bool { return a < b }
+	for _, id := range sortedKeys(admins, byID) {
+		if _, err := tx.ExecContext(ctx, `UPDATE admins
+SET users_usage = COALESCE(users_usage, 0) + ?, lifetime_usage = COALESCE(lifetime_usage, 0) + ?
+WHERE id = ?`, admins[id], admins[id], id); err != nil {
+			return fmt.Errorf("admin %d: %w", id, err)
+		}
+	}
+	for _, id := range sortedKeys(services, byID) {
+		if _, err := tx.ExecContext(ctx, `UPDATE services
+SET used_traffic = COALESCE(used_traffic, 0) + ?, lifetime_used_traffic = COALESCE(lifetime_used_traffic, 0) + ?,
+    users_usage = COALESCE(users_usage, 0) + ?, updated_at = ?
+WHERE id = ?`, services[id], services[id], services[id], now, id); err != nil {
+			return fmt.Errorf("service %d: %w", id, err)
+		}
+	}
+	byPair := func(a, b [2]int64) bool { return a[0] < b[0] || (a[0] == b[0] && a[1] < b[1]) }
+	for _, key := range sortedKeys(adminServices, byPair) {
+		if _, err := tx.ExecContext(ctx, `UPDATE service_admins
+SET used_traffic = COALESCE(used_traffic, 0) + ?, lifetime_used_traffic = COALESCE(lifetime_used_traffic, 0) + ?, updated_at = ?
+WHERE admin_id = ? AND service_id = ?`, adminServices[key], adminServices[key], now, key[0], key[1]); err != nil {
+			return fmt.Errorf("admin %d service %d: %w", key[0], key[1], err)
+		}
+	}
+	return nil
 }
 
 // StateDB keeps the script's bookkeeping in its own MySQL database.
