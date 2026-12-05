@@ -604,3 +604,14 @@ func TestInvalidUsernameUsesSafeName(t *testing.T) {
 		t.Fatalf("second run created again: %+v %+v", stats, e.panel.creates)
 	}
 }
+
+func TestRecreatedUserIsNotDisabledByItsOldRow(t *testing.T) {
+	e := newEnv(t, alice()) // the re-created user (id 1); the deleted old row (id 2) is no longer listed
+	e.panel.users[6] = &PanelUser{ID: 6, Username: "aalicea", Status: "active", DataLimit: 300 * gb, Expire: 1_900_000_000, VlessID: uuidA, GroupIDs: []int64{1, 2, 3}}
+	e.state.rows[1] = State{RebeccaID: 1, PanelID: 6, PanelUsername: "aalicea", RebeccaUsedAfter: 5 * gb}
+	e.state.rows[2] = State{RebeccaID: 2, PanelID: 6, PanelUsername: "aalicea"}
+	stats := e.run(t)
+	if e.panel.users[6].Status != "active" || stats.Disabled != 0 {
+		t.Fatalf("panel user disabled by the old row: status=%s stats=%+v", e.panel.users[6].Status, stats)
+	}
+}

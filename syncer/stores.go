@@ -50,6 +50,7 @@ SELECT u.id,
                   WHERE c.user_id = u.id AND LOWER(c.type) = 'vless'
                   ORDER BY c.id LIMIT 1), '')
   FROM users u
+ WHERE LOWER(COALESCE(u.status, '')) <> 'deleted' -- Rebecca keeps deleted rows; a re-created user would fight its old row
  ORDER BY u.id`)
 	if err != nil {
 		return nil, err
