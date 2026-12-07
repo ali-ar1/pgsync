@@ -22,7 +22,7 @@ func TestParseSubFormats(t *testing.T) {
 	a := "vless://id@151.101.36.222:443?security=tls&sni=video.example&type=xhttp&host=Gor5.global.ssl.fastly.net&path=%2F#DE%201"
 	b := "trojan://pw@Host.Example:443?sni=x#NL" // no host parameter: the address is used
 	vm := "vmess://" + b64(`{"add":"1.2.3.4","host":"cdn.example","port":"443","ps":"VM"}`)
-	want := []subConfig{{"Gor5.global.ssl.fastly.net", "DE 1"}, {"Host.Example", "NL"}, {"cdn.example", "VM"}}
+	want := []subConfig{{"Gor5.global.ssl.fastly.net", "DE 1", "151.101.36.222"}, {"Host.Example", "NL", "Host.Example"}, {"cdn.example", "VM", "1.2.3.4"}}
 	for name, body := range map[string]string{
 		"plain":       a + "\n" + b + "\r\n" + vm,
 		"one block":   b64(a + "\n" + b + "\n" + vm),
@@ -63,12 +63,12 @@ func TestSubWindowMergesByPositionRollsOverAndSwitches(t *testing.T) {
 
 	// Config 2 is named per user in each subscription; it is still one row.
 	w.add(t0.Add(15*time.Second), [subSlots]*fetchResult{
-		res(subConfig{"h0", "info"}, subConfig{"h1", "300 GB left"}, subConfig{"h2", "DE"}), nil,
-		res(subConfig{"h0", "info"}, subConfig{"H1", "user X"})})
+		res(subConfig{Host: "h0", Name: "info"}, subConfig{Host: "h1", Name: "300 GB left"}, subConfig{Host: "h2", Name: "DE"}), nil,
+		res(subConfig{Host: "h0", Name: "info"}, subConfig{Host: "H1", Name: "user X"})})
 	w.add(t0.Add(30*time.Second), [subSlots]*fetchResult{
-		{err: errors.New("timeout")}, nil, res(subConfig{"h0", "info"}, subConfig{"h3", "user X"})})
+		{err: errors.New("timeout")}, nil, res(subConfig{Host: "h0", Name: "info"}, subConfig{Host: "h3", Name: "user X"})})
 	w.add(t0.Add(45*time.Second), [subSlots]*fetchResult{
-		res(subConfig{"h0", "info"}, subConfig{"h1", "299 GB left"}, subConfig{"h2", "DE"})})
+		res(subConfig{Host: "h0", Name: "info"}, subConfig{Host: "h1", Name: "299 GB left"}, subConfig{Host: "h2", Name: "DE"})})
 	s := w.snapshot(t0.Add(50 * time.Second))
 	if got := names(s.Cur.Configs); got != "1:info,2:299 GB left|user X,3:DE" {
 		t.Fatalf("rows = %s", got)
@@ -85,13 +85,13 @@ func TestSubWindowMergesByPositionRollsOverAndSwitches(t *testing.T) {
 	}
 
 	for i := 0; i < showHosts+3; i++ {
-		w.add(t0.Add(50*time.Second), [subSlots]*fetchResult{res(subConfig{fmt.Sprintf("x%d", i), "many"})})
+		w.add(t0.Add(50*time.Second), [subSlots]*fetchResult{res(subConfig{Host: fmt.Sprintf("x%d", i), Name: "many"})})
 	}
 	if c := w.snapshot(t0.Add(55 * time.Second)).Cur.Configs[0]; len(c.Hosts) != showHosts || c.More != 4 || strings.Count(c.Copy, ",") != showHosts+3 { // h0 plus x0..x10; copy has all
 		t.Fatalf("host cap: %+v", c)
 	}
 
-	w.add(t0.Add(subWindow+time.Second), [subSlots]*fetchResult{res(subConfig{"h9", "Z"})}) // new window
+	w.add(t0.Add(subWindow+time.Second), [subSlots]*fetchResult{res(subConfig{Host: "h9", Name: "Z"})}) // new window
 	s = w.snapshot(t0.Add(subWindow + 2*time.Second))
 	if s.Prev == nil || len(s.History) != 0 || len(s.Prev.Configs) != 3 || !s.Prev.End.Equal(t0.Add(subWindow)) || names(s.Cur.Configs) != "1:Z" {
 		t.Fatalf("rollover: prev=%+v history=%d cur=%+v", s.Prev, len(s.History), s.Cur)
@@ -129,7 +129,7 @@ func TestPanelStateSurvivesRestart(t *testing.T) {
 	m.sub = newSubWatch(envPath, urls, now)
 	m.record(syncer.Stats{RebeccaUsers: 18109, Created: 2}, nil)
 	m.logf("update %q failed: %v", "ali", "timeout")
-	m.sub.add(now, [subSlots]*fetchResult{res(subConfig{"h1", "A"})})
+	m.sub.add(now, [subSlots]*fetchResult{res(subConfig{Host: "h1", Name: "A"})})
 	if err := m.save(statePath); err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +142,7 @@ func TestPanelStateSurvivesRestart(t *testing.T) {
 	if s.Last == nil || s.Last.Stats.RebeccaUsers != 18109 || s.Total.Created != 2 || len(s.Logs) != 1 || !s.Started.Equal(m.since) {
 		t.Fatalf("monitor not restored: %+v", s)
 	}
-	m2.sub.add(now.Add(time.Minute), [subSlots]*fetchResult{res(subConfig{"h1", "A"})})
+	m2.sub.add(now.Add(time.Minute), [subSlots]*fetchResult{res(subConfig{Host: "h1", Name: "A"})})
 	if c := m2.snapshot().Sub.Cur.Configs; len(c) != 1 || c[0].Count != 2 {
 		t.Fatalf("window not continued: %+v", c)
 	}
@@ -188,7 +188,7 @@ func TestSubFormRefusesCrossSitePost(t *testing.T) {
 	if v, _ := syncer.ReadEnvFile(envPath); v[keySubURL] != "https://s.example/sub/x" || v[keySubURL3] != "https://t.example/sub/y" || v[keySubURL2] != "" {
 		t.Fatalf("env: %v", v)
 	}
-	m.sub.add(time.Now(), [subSlots]*fetchResult{res(subConfig{"h1", "Germany"}), nil, res(subConfig{"h2", "Finland"})})
+	m.sub.add(time.Now(), [subSlots]*fetchResult{res(subConfig{Host: "h1", Name: "Germany"}), nil, res(subConfig{Host: "h2", Name: "Finland"})})
 	for _, path := range []string{"/", "/sub"} {
 		req := httptest.NewRequest("GET", path, nil)
 		req.SetBasicAuth("admin", "secret1")

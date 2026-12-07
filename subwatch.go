@@ -42,7 +42,7 @@ var subKeys = [subSlots]string{keySubURL, keySubURL2, keySubURL3, keySubURL4}
 // envMu serialises read-modify-write of the settings file.
 var envMu sync.Mutex
 
-type subConfig struct{ Host, Name string }
+type subConfig struct{ Host, Name, Addr string } // Addr: the address (IP) the link connects to
 
 type hostStat struct {
 	Host  string
@@ -57,6 +57,7 @@ type configStat struct {
 	Hosts []hostStat // at most showHosts
 	More  int        // further hosts not listed
 	Copy  string     // every host, most used first, comma separated (copy button)
+	Addrs string     // every address (IP), most used first, comma separated
 }
 
 // subSource is one subscription's fetch results within a window.
@@ -82,6 +83,7 @@ type subWindowView struct {
 type configAgg struct {
 	Names [subSlots]string     // latest name per subscription
 	Hosts map[string]*hostStat // lower(host) -> stat
+	Addrs map[string]*hostStat // lower(address) -> stat
 }
 
 // subState is the running window, saved across restarts.
@@ -177,6 +179,7 @@ func (w *subWatch) view() subWindowView {
 			all[i] = h.Host
 		}
 		c.Copy = strings.Join(all, ",")
+		c.Addrs = joinByCount(agg.Addrs)
 		if len(c.Hosts) > showHosts {
 			c.More = len(c.Hosts) - showHosts
 			c.Hosts = c.Hosts[:showHosts]
@@ -258,8 +261,37 @@ func (w *subWatch) add(now time.Time, results [subSlots]*fetchResult) {
 				agg.Hosts[key] = h
 			}
 			h.Count++
+			if c.Addr != "" {
+				if agg.Addrs == nil { // windows saved before addresses were counted
+					agg.Addrs = map[string]*hostStat{}
+				}
+				akey := strings.ToLower(c.Addr)
+				if agg.Addrs[akey] == nil {
+					agg.Addrs[akey] = &hostStat{Host: c.Addr}
+				}
+				agg.Addrs[akey].Count++
+			}
 		}
 	}
+}
+
+// joinByCount lists the values, most used first, comma separated.
+func joinByCount(m map[string]*hostStat) string {
+	list := make([]hostStat, 0, len(m))
+	for _, h := range m {
+		list = append(list, *h)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Count != list[j].Count {
+			return list[i].Count > list[j].Count
+		}
+		return list[i].Host < list[j].Host
+	})
+	out := make([]string, len(list))
+	for i, h := range list {
+		out[i] = h.Host
+	}
+	return strings.Join(out, ",")
 }
 
 func validSubURL(raw string) error {
@@ -511,11 +543,11 @@ func parseLink(link string) (subConfig, bool) {
 		if json.Unmarshal([]byte(decoded), &vm) != nil || vm.Add == "" {
 			return subConfig{}, false
 		}
-		return subConfig{Host: firstNonEmpty(vm.Host, vm.Add), Name: vm.Ps}, true
+		return subConfig{Host: firstNonEmpty(vm.Host, vm.Add), Name: vm.Ps, Addr: vm.Add}, true
 	}
 	u, err := url.Parse(link)
 	if err != nil || u.Hostname() == "" {
 		return subConfig{}, false
 	}
-	return subConfig{Host: firstNonEmpty(u.Query().Get("host"), u.Hostname()), Name: u.Fragment}, true
+	return subConfig{Host: firstNonEmpty(u.Query().Get("host"), u.Hostname()), Name: u.Fragment, Addr: u.Hostname()}, true
 }

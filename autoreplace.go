@@ -13,31 +13,50 @@ import (
 )
 
 // Automatic replacement: each Rebecca host can be tied to a config number of
-// the subscription monitor. When a full 8-minute window ends, the Host
-// values of that Rebecca host are compared with the hosts the config used in
-// the window; if the two sets differ at all, Rebecca's are replaced. Rebecca
-// reads hosts from its database for every subscription, so no restart is
-// needed.
+// the subscription monitor. When a full window ends, the Host values and/or
+// the addresses (IPs) of that Rebecca host are compared with the ones the
+// config used in the window; if a set differs at all, Rebecca's is replaced.
+// Rebecca reads hosts from its database for every subscription, so no
+// restart is needed.
 
-// rebHost is one active Rebecca host (its Host header values, in order).
+// What a mapping replaces.
+const (
+	modeHost = "host" // the Host header values (default)
+	modeIP   = "ip"   // the addresses
+	modeBoth = "both"
+)
+
+func validMode(m string) bool { return m == modeHost || m == modeIP || m == modeBoth }
+
+// autoTarget is the config a Rebecca host follows and what it takes from it.
+type autoTarget struct {
+	Config int // 1-based
+	Mode   string
+}
+
+// rebHost is one active Rebecca host (its values, in order).
 type rebHost struct {
 	ID     int64
 	Remark string
 	Hosts  []string
+	Addrs  []string
 }
 
 // hostStore is the part of Rebecca's database automatic replacement uses.
 type hostStore interface {
 	ActiveHosts(ctx context.Context) ([]rebHost, error)
-	SetHosts(ctx context.Context, id int64, hosts []string) error
+	// SetValues replaces one field: "host" or "address".
+	SetValues(ctx context.Context, id int64, field string, values []string) error
 }
 
 type autoResult struct {
 	HostID int64
 	Remark string
 	Config int
-	Status string // ok | replaced | a problem
-	Hosts  string // the hosts Rebecca has after the check
+	Mode   string
+	Status string // ok | replaced | a problem (one part per field)
+	Hosts  string // the Host values Rebecca has after the check
+	Addrs  string // the addresses Rebecca has after the check
 }
 
 type autoReplace struct {
@@ -46,7 +65,7 @@ type autoReplace struct {
 	store   hostStore
 	logf    func(string, ...any)
 	enabled bool
-	mapping map[int64]int // Rebecca host id -> config number (1-based)
+	mapping map[int64]autoTarget // Rebecca host id -> target
 	last    time.Time
 	window  string // the window the last check used
 	results []autoResult
@@ -57,21 +76,29 @@ func newAutoReplace(envPath string, v map[string]string, store hostStore, logf f
 		enabled: v[keyAutoReplace] == "1", mapping: parseAutoMap(v[keyAutoMap])}
 }
 
-// parseAutoMap reads "hostID:config,hostID:config"; bad pairs are skipped.
-func parseAutoMap(s string) map[int64]int {
-	out := map[int64]int{}
+// parseAutoMap reads "hostID:config[:mode],..."; mode defaults to host and
+// bad pairs are skipped.
+func parseAutoMap(s string) map[int64]autoTarget {
+	out := map[int64]autoTarget{}
 	for _, pair := range strings.Split(s, ",") {
-		id, cfg, ok := strings.Cut(strings.TrimSpace(pair), ":")
-		hostID, err1 := strconv.ParseInt(id, 10, 64)
-		config, err2 := strconv.Atoi(cfg)
-		if ok && err1 == nil && err2 == nil && hostID > 0 && config > 0 {
-			out[hostID] = config
+		parts := strings.Split(strings.TrimSpace(pair), ":")
+		if len(parts) < 2 || len(parts) > 3 {
+			continue
+		}
+		hostID, err1 := strconv.ParseInt(parts[0], 10, 64)
+		config, err2 := strconv.Atoi(parts[1])
+		mode := modeHost
+		if len(parts) == 3 {
+			mode = parts[2]
+		}
+		if err1 == nil && err2 == nil && hostID > 0 && config > 0 && validMode(mode) {
+			out[hostID] = autoTarget{Config: config, Mode: mode}
 		}
 	}
 	return out
 }
 
-func formatAutoMap(m map[int64]int) string {
+func formatAutoMap(m map[int64]autoTarget) string {
 	ids := make([]int64, 0, len(m))
 	for id := range m {
 		ids = append(ids, id)
@@ -79,13 +106,13 @@ func formatAutoMap(m map[int64]int) string {
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	pairs := make([]string, len(ids))
 	for i, id := range ids {
-		pairs[i] = fmt.Sprintf("%d:%d", id, m[id])
+		pairs[i] = fmt.Sprintf("%d:%d:%s", id, m[id].Config, m[id].Mode)
 	}
 	return strings.Join(pairs, ",")
 }
 
 // set saves the switch and the mapping.
-func (a *autoReplace) set(enabled bool, mapping map[int64]int) error {
+func (a *autoReplace) set(enabled bool, mapping map[int64]autoTarget) error {
 	on := ""
 	if enabled {
 		on = "1"
@@ -114,6 +141,13 @@ func sameHostSet(a, b []string) bool {
 	return len(other) == len(set)
 }
 
+func splitList(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, ",")
+}
+
 // apply checks every mapped Rebecca host against the window that just ended.
 func (a *autoReplace) apply(ctx context.Context, w subWindowView) {
 	a.mu.Lock()
@@ -122,11 +156,9 @@ func (a *autoReplace) apply(ctx context.Context, w subWindowView) {
 	if !enabled || len(mapping) == 0 {
 		return
 	}
-	byIndex := map[int][]string{}
+	configs := map[int]configStat{}
 	for _, c := range w.Configs {
-		if c.Copy != "" {
-			byIndex[c.Index] = strings.Split(c.Copy, ",")
-		}
+		configs[c.Index] = c
 	}
 	var results []autoResult
 	hosts, err := a.store.ActiveHosts(ctx)
@@ -147,26 +179,41 @@ func (a *autoReplace) apply(ctx context.Context, w subWindowView) {
 		if err != nil {
 			break
 		}
+		target := mapping[id]
 		h, found := byID[id]
-		r := autoResult{HostID: id, Remark: h.Remark, Config: mapping[id], Hosts: strings.Join(h.Hosts, ",")}
-		want := byIndex[r.Config]
-		switch {
-		case !found:
+		r := autoResult{HostID: id, Remark: h.Remark, Config: target.Config, Mode: target.Mode,
+			Hosts: strings.Join(h.Hosts, ","), Addrs: strings.Join(h.Addrs, ",")}
+		if !found {
 			r.Status = "host not found or disabled in Rebecca"
-		case len(want) == 0:
-			// Never empty a Rebecca host because the subscription gave nothing.
-			r.Status = fmt.Sprintf("config #%d had no hosts in this window; left unchanged", r.Config)
-		case sameHostSet(h.Hosts, want):
-			r.Status = "ok"
-		default:
-			if setErr := a.store.SetHosts(ctx, id, want); setErr != nil {
-				r.Status = "error: " + setErr.Error()
-				a.logf("automatic replacement: host %d (%s) update failed: %v", id, h.Remark, setErr)
-				break
-			}
-			r.Status = "replaced" // shown in the results table; the log only gets errors
-			r.Hosts = strings.Join(want, ",")
+			results = append(results, r)
+			continue
 		}
+		var parts []string
+		check := func(label, field string, have, want []string, after *string) {
+			switch {
+			case len(want) == 0:
+				// Never empty a Rebecca host because the subscription gave nothing.
+				parts = append(parts, fmt.Sprintf("%s: config #%d had none in this window; left unchanged", label, target.Config))
+			case sameHostSet(have, want):
+				parts = append(parts, label+": ok")
+			default:
+				if setErr := a.store.SetValues(ctx, id, field, want); setErr != nil {
+					parts = append(parts, label+": error: "+setErr.Error())
+					a.logf("automatic replacement: host %d (%s) %s update failed: %v", id, h.Remark, label, setErr)
+					return
+				}
+				parts = append(parts, label+": replaced") // shown in the results table; the log only gets errors
+				*after = strings.Join(want, ",")
+			}
+		}
+		c := configs[target.Config]
+		if target.Mode == modeHost || target.Mode == modeBoth {
+			check("host", "host", h.Hosts, splitList(c.Copy), &r.Hosts)
+		}
+		if target.Mode == modeIP || target.Mode == modeBoth {
+			check("ip", "address", h.Addrs, splitList(c.Addrs), &r.Addrs)
+		}
+		r.Status = strings.Join(parts, " · ")
 		results = append(results, r)
 	}
 	a.mu.Lock()
@@ -193,13 +240,13 @@ func (a *autoReplace) snapshot() autoView {
 // rebeccaHosts reads and writes Rebecca's hosts table.
 type rebeccaHosts struct {
 	db        *sql.DB
-	noOptions bool // older Rebecca without the host_options column
+	noOptions bool // older Rebecca without the *_options columns
 }
 
 func (r *rebeccaHosts) ActiveHosts(ctx context.Context) ([]rebHost, error) {
-	query := "SELECT id, remark, COALESCE(host, ''), host_options FROM hosts WHERE COALESCE(is_disabled, 0) = 0 ORDER BY sort, id"
+	query := "SELECT id, remark, COALESCE(host, ''), host_options, COALESCE(address, ''), address_options FROM hosts WHERE COALESCE(is_disabled, 0) = 0 ORDER BY sort, id"
 	if r.noOptions {
-		query = "SELECT id, remark, COALESCE(host, ''), NULL FROM hosts WHERE COALESCE(is_disabled, 0) = 0 ORDER BY id"
+		query = "SELECT id, remark, COALESCE(host, ''), NULL, COALESCE(address, ''), NULL FROM hosts WHERE COALESCE(is_disabled, 0) = 0 ORDER BY id"
 	}
 	rows, err := r.db.QueryContext(ctx, query)
 	if err != nil && !r.noOptions && strings.Contains(err.Error(), "Error 1054") { // unknown column
@@ -213,42 +260,53 @@ func (r *rebeccaHosts) ActiveHosts(ctx context.Context) ([]rebHost, error) {
 	var out []rebHost
 	for rows.Next() {
 		var h rebHost
-		var host string
-		var options sql.NullString
-		if err := rows.Scan(&h.ID, &h.Remark, &host, &options); err != nil {
+		var host, addr string
+		var hostOptions, addrOptions sql.NullString
+		if err := rows.Scan(&h.ID, &h.Remark, &host, &hostOptions, &addr, &addrOptions); err != nil {
 			return nil, err
 		}
-		h.Hosts = splitHosts(host)
-		if options.Valid && options.String != "" {
-			var extra []string
-			if json.Unmarshal([]byte(options.String), &extra) == nil {
-				for _, e := range extra {
-					h.Hosts = append(h.Hosts, splitHosts(e)...)
-				}
-			}
-		}
+		h.Hosts = withOptions(host, hostOptions)
+		h.Addrs = withOptions(addr, addrOptions)
 		out = append(out, h)
 	}
 	return out, rows.Err()
 }
 
-// SetHosts stores every host in host as one comma list and clears
-// host_options, the way Rebecca's own panel saves them, then reads the row
-// back to confirm the change stuck.
-func (r *rebeccaHosts) SetHosts(ctx context.Context, id int64, hosts []string) error {
-	list := strings.Join(hosts, ",")
-	query := "UPDATE hosts SET host = ?, host_options = NULL WHERE id = ?"
+// withOptions is the value list plus its JSON rotation options, the choices
+// Rebecca picks from.
+func withOptions(value string, options sql.NullString) []string {
+	out := splitHosts(value)
+	if options.Valid && options.String != "" {
+		var extra []string
+		if json.Unmarshal([]byte(options.String), &extra) == nil {
+			for _, e := range extra {
+				out = append(out, splitHosts(e)...)
+			}
+		}
+	}
+	return out
+}
+
+// SetValues stores every value in the field as one comma list and clears its
+// *_options, the way Rebecca's own panel saves them, then reads the row back
+// to confirm the change stuck.
+func (r *rebeccaHosts) SetValues(ctx context.Context, id int64, field string, values []string) error {
+	if field != "host" && field != "address" { // the name goes into SQL
+		return fmt.Errorf("unknown field %q", field)
+	}
+	list := strings.Join(values, ",")
+	query := "UPDATE hosts SET " + field + " = ?, " + field + "_options = NULL WHERE id = ?"
 	if r.noOptions {
-		query = "UPDATE hosts SET host = ? WHERE id = ?"
+		query = "UPDATE hosts SET " + field + " = ? WHERE id = ?"
 	}
 	if _, err := r.db.ExecContext(ctx, query, list, id); err != nil {
 		return err
 	}
 	var stored string
-	if err := r.db.QueryRowContext(ctx, "SELECT COALESCE(host, '') FROM hosts WHERE id = ?", id).Scan(&stored); err != nil {
+	if err := r.db.QueryRowContext(ctx, "SELECT COALESCE("+field+", '') FROM hosts WHERE id = ?", id).Scan(&stored); err != nil {
 		return fmt.Errorf("read back: %w", err)
 	}
-	if !sameHostSet(splitHosts(stored), hosts) {
+	if !sameHostSet(splitHosts(stored), values) {
 		return fmt.Errorf("write did not stick: Rebecca has %q", stored)
 	}
 	return nil

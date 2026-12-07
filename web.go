@@ -210,10 +210,12 @@ type autoPage struct {
 }
 
 type autoRow struct {
-	ID      int64
-	Remark  string
-	Current string
-	Config  int // 0 = not mapped
+	ID           int64
+	Remark       string
+	Current      string // Host values now
+	CurrentAddrs string // addresses (IPs) now
+	Config       int    // 0 = not mapped
+	Mode         string // host | ip | both
 }
 
 func basicAuth(user, pass string, next http.Handler) http.Handler {
@@ -268,7 +270,12 @@ func (m *monitor) handler(user, pass string) http.Handler {
 			page.Err = err.Error()
 		}
 		for _, h := range hosts {
-			page.Hosts = append(page.Hosts, autoRow{ID: h.ID, Remark: h.Remark, Current: strings.Join(h.Hosts, ","), Config: mapping[h.ID]})
+			t := mapping[h.ID]
+			if t.Mode == "" {
+				t.Mode = modeHost
+			}
+			page.Hosts = append(page.Hosts, autoRow{ID: h.ID, Remark: h.Remark, Current: strings.Join(h.Hosts, ","),
+				CurrentAddrs: strings.Join(h.Addrs, ","), Config: t.Config, Mode: t.Mode})
 		}
 		if m.sub != nil {
 			page.Configs = m.sub.snapshot(time.Now()).Cur.Configs
@@ -288,7 +295,7 @@ func (m *monitor) handler(user, pass string) http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		mapping := map[int64]int{}
+		mapping := map[int64]autoTarget{}
 		for key, values := range r.PostForm {
 			idText, ok := strings.CutPrefix(key, "map")
 			value := strings.TrimSpace(strings.Join(values, ""))
@@ -301,7 +308,15 @@ func (m *monitor) handler(user, pass string) http.Handler {
 				http.Error(w, fmt.Sprintf("bad config number %q for host %s", value, idText), http.StatusBadRequest)
 				return
 			}
-			mapping[id] = config
+			mode := r.PostFormValue("mode" + idText)
+			if mode == "" {
+				mode = modeHost
+			}
+			if !validMode(mode) {
+				http.Error(w, fmt.Sprintf("bad mode %q for host %s", mode, idText), http.StatusBadRequest)
+				return
+			}
+			mapping[id] = autoTarget{Config: config, Mode: mode}
 		}
 		enabled := r.PostFormValue("enabled") == "1"
 		if err := m.auto.set(enabled, mapping); err != nil {
@@ -389,6 +404,9 @@ func isErrorLine(s string) bool {
 var pageTemplate = template.Must(template.New("page").Funcs(template.FuncMap{
 	"gb":    gbText,
 	"isErr": isErrorLine,
+	"autoBad": func(status string) bool {
+		return strings.Contains(status, "error") || strings.Contains(status, "not found") || strings.Contains(status, "unchanged")
+	},
 	"ago":   func(now, t time.Time) string { return now.Sub(t).Round(time.Second).String() + " ago" },
 	"ms":    func(d time.Duration) string { return d.Round(time.Millisecond).String() },
 	"clock": func(t time.Time) string { return t.Format("2006-01-02 15:04:05") },
@@ -461,8 +479,8 @@ tr.err td{background:#fdecea}
 {{with .Auto}}
 <h2>Automatic replacement · {{if .Enabled}}<span class="good">on</span>{{else}}off{{end}} · {{.Mapped}} hosts mapped · <a href="/auto">settings</a></h2>
 {{if .Results}}<p><small>Last check {{clock .Last}} · window {{.Window}}</small></p>
-<table><tr><th>Rebecca host</th><th>Config #</th><th>Result</th><th>Hosts now</th></tr>
-{{range .Results}}<tr{{if not (or (eq .Status "ok") (eq .Status "replaced"))}} class="err"{{end}}><td>{{if .HostID}}{{.HostID}} · {{.Remark}}{{end}}</td><td>{{if .Config}}{{.Config}}{{end}}</td><td>{{if eq .Status "replaced"}}<b>replaced</b>{{else}}{{.Status}}{{end}}</td><td><small>{{.Hosts}}</small></td></tr>
+<table><tr><th>Rebecca host</th><th>Config #</th><th>Replaces</th><th>Result</th><th>Hosts now</th><th>IPs now</th></tr>
+{{range .Results}}<tr{{if autoBad .Status}} class="err"{{end}}><td>{{if .HostID}}{{.HostID}} · {{.Remark}}{{end}}</td><td>{{if .Config}}{{.Config}}{{end}}</td><td>{{.Mode}}</td><td>{{.Status}}</td><td><small>{{.Hosts}}</small></td><td><small>{{.Addrs}}</small></td></tr>
 {{end}}</table>
 {{else if .Enabled}}<p>Waiting for the current 8-minute window to end.</p>{{end}}
 {{end}}
@@ -526,21 +544,24 @@ table{width:100%;border-collapse:collapse}th,td{padding:6px 8px;border-bottom:1p
 input[type=number]{width:70px;padding:4px}button{font:inherit;padding:4px 10px;cursor:pointer}.bad{color:#c62828}small{color:#555;word-break:break-all}</style>
 </head><body>
 <h2>Automatic replacement</h2>
-<p>When an 8-minute window ends, every Rebecca host below that has a config number gets the hosts that config used in the window. If even one host differs, Rebecca's list is replaced; if they match, nothing changes. A config with no hosts in a window never empties a Rebecca host.</p>
+<p>When an 8-minute window ends, every Rebecca host below that has a config number gets the Host values (Host), the addresses (IP only) or both (IP + Host) that config used in the window. If even one value differs, Rebecca's list is replaced; if they match, nothing changes. A config with nothing in a window never empties a Rebecca host.</p>
 {{if .Err}}<p class="bad"><b>Could not read Rebecca hosts:</b> {{.Err}}</p>{{end}}
 <form method="post" action="/auto">
 <p><label><input type="checkbox" name="enabled" value="1"{{if .Enabled}} checked{{end}}> <b>Automatic replacement on</b></label></p>
-<table><tr><th>ID</th><th>Rebecca host (active)</th><th>Host values now</th><th>Config #</th></tr>
-{{range .Hosts}}<tr><td>{{.ID}}</td><td>{{.Remark}}</td><td><small>{{.Current}}</small></td><td>
+<table><tr><th>ID</th><th>Rebecca host (active)</th><th>Host values now</th><th>IPs now</th><th>Config # and what to replace</th></tr>
+{{range .Hosts}}<tr><td>{{.ID}}</td><td>{{.Remark}}</td><td><small>{{.Current}}</small></td><td><small>{{.CurrentAddrs}}</small></td><td>
 <button type="button" class="add"{{if .Config}} hidden{{end}}>+</button>
-<span class="pick"{{if not .Config}} hidden{{end}}><input type="number" min="1" name="map{{.ID}}" value="{{if .Config}}{{.Config}}{{end}}"> <button type="button" class="rm" title="remove">×</button></span>
+<span class="pick"{{if not .Config}} hidden{{end}}><input type="number" min="1" name="map{{.ID}}" value="{{if .Config}}{{.Config}}{{end}}"> <button type="button" class="rm" title="remove">×</button>
+<br><label><input type="radio" name="mode{{.ID}}" value="host"{{if eq .Mode "host"}} checked{{end}}> Host</label>
+<label><input type="radio" name="mode{{.ID}}" value="ip"{{if eq .Mode "ip"}} checked{{end}}> IP only</label>
+<label><input type="radio" name="mode{{.ID}}" value="both"{{if eq .Mode "both"}} checked{{end}}> IP + Host</label></span>
 </td></tr>
 {{else}}<tr><td colspan="4">no active hosts</td></tr>{{end}}</table>
 <p><button type="submit">Save</button> &nbsp;<a href="/">back</a></p>
 </form>
 {{if .Configs}}<h3>Config numbers (current window)</h3>
-<table><tr><th>#</th><th>Names</th><th>Hosts so far</th></tr>
-{{range .Configs}}<tr><td>{{.Index}}</td><td>{{range .Names}}<div>{{.}}</div>{{end}}</td><td><small>{{.Copy}}</small></td></tr>{{end}}</table>{{end}}
+<table><tr><th>#</th><th>Names</th><th>Hosts so far</th><th>IPs so far</th></tr>
+{{range .Configs}}<tr><td>{{.Index}}</td><td>{{range .Names}}<div>{{.}}</div>{{end}}</td><td><small>{{.Copy}}</small></td><td><small>{{.Addrs}}</small></td></tr>{{end}}</table>{{end}}
 <script>
 document.addEventListener("click", (e) => {
   const cell = e.target.closest("td");
