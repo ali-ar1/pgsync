@@ -456,9 +456,6 @@ func run(ctx context.Context, envPath string, mode string) error {
 			mon.auto.apply(applyCtx, w)
 		}
 		go mon.sub.loop(ctx, mon.logf)
-		if v[keyWebPort] != "" {
-			go mon.serveWeb(ctx, v)
-		}
 	}
 
 	const gb = int64(1 << 30)
@@ -474,13 +471,19 @@ func run(ctx context.Context, envPath string, mode string) error {
 			Logf:        mon.logf,
 		},
 	}
+	mon.engine = engine
+	if mode == "run" && v[keyWebPort] != "" {
+		go mon.serveWeb(ctx, v)
+	}
 	interval := time.Duration(intSetting(v, keyInterval, 60)) * time.Second
 	log.Printf("pgsync started: %d Rebecca users, panel %s, every %s", users, v[keyPanelURL], interval)
 
 	cycle := func() {
 		cycleCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 		defer cancel()
+		mon.syncMu.Lock() // a cleanup delete runs alone
 		stats, err := engine.RunOnce(cycleCtx)
+		mon.syncMu.Unlock()
 		mon.record(stats, err)
 		prefix := ""
 		if mode == "dry-run" {

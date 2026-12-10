@@ -531,3 +531,51 @@ func (e *Engine) runTask(ctx context.Context, t *task) {
 		}
 	}
 }
+
+// PanelOrphans returns the PasarGuard users that belong to no current
+// (not deleted) Rebecca user: not tied to one by saved state, not under one
+// of its names, and not carrying its UUID. Nothing is changed.
+func (e *Engine) PanelOrphans(ctx context.Context) (orphans []PanelUser, rebeccaUsers, panelUsers int, err error) {
+	rbUsers, err := e.Rebecca.ListUsers(ctx)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("read rebecca users: %w", err)
+	}
+	if len(rbUsers) == 0 {
+		return nil, 0, 0, errors.New("Rebecca returned no users; refusing to judge PasarGuard users")
+	}
+	states, err := e.State.Load(ctx)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("load state: %w", err)
+	}
+	all, err := e.Panel.ListUsers(ctx)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("read pasarguard users: %w", err)
+	}
+	keepID := map[int64]bool{}
+	keepName := map[string]bool{}
+	keepUUID := map[string]bool{}
+	for _, rb := range rbUsers {
+		if st, ok := states[rb.ID]; ok && st.PanelID > 0 {
+			keepID[st.PanelID] = true
+		}
+		for _, name := range PanelUsernames(rb) {
+			keepName[strings.ToLower(name)] = true
+		}
+		if id, ok := normalizeUUID(rb.UUID); ok {
+			keepUUID[id] = true
+		}
+	}
+	for _, pu := range all {
+		if keepID[pu.ID] || keepName[strings.ToLower(pu.Username)] {
+			continue
+		}
+		if id, ok := normalizeUUID(pu.VlessID); ok && keepUUID[id] {
+			continue
+		}
+		orphans = append(orphans, pu)
+	}
+	if len(all) > 0 && len(orphans) == len(all) {
+		return nil, len(rbUsers), len(all), errors.New("every PasarGuard user looks unowned; refusing")
+	}
+	return orphans, len(rbUsers), len(all), nil
+}

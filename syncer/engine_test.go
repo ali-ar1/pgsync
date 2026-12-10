@@ -103,6 +103,15 @@ func (p *fakePanel) ModifyUser(_ context.Context, user PanelUser, in UserInput) 
 	return nil
 }
 
+func (p *fakePanel) DeleteUsers(_ context.Context, users []PanelUser) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, u := range users {
+		delete(p.users, u.ID)
+	}
+	return nil
+}
+
 func (p *fakePanel) ResetUsage(_ context.Context, user PanelUser) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -613,5 +622,33 @@ func TestRecreatedUserIsNotDisabledByItsOldRow(t *testing.T) {
 	stats := e.run(t)
 	if e.panel.users[6].Status != "active" || stats.Disabled != 0 {
 		t.Fatalf("panel user disabled by the old row: status=%s stats=%+v", e.panel.users[6].Status, stats)
+	}
+}
+
+func TestPanelOrphans(t *testing.T) {
+	e := newEnv(t, alice())
+	bob := RebeccaUser{ID: 2, Username: "bob", Status: "disabled", UUID: uuidB}
+	e.rebecca.users[2] = &bob
+	e.panel.users[10] = &PanelUser{ID: 10, Username: "x1"}                       // tied by state
+	e.panel.users[11] = &PanelUser{ID: 11, Username: "abob" + "a"}               // bob's fallback name
+	e.panel.users[12] = &PanelUser{ID: 12, Username: "other", VlessID: uuidA}    // alice's UUID
+	e.panel.users[13] = &PanelUser{ID: 13, Username: "gone", Status: "disabled"} // deleted from Rebecca
+	e.panel.users[14] = &PanelUser{ID: 14, Username: "extra", Status: "active"}  // never in Rebecca
+	e.state.rows[1] = State{RebeccaID: 1, PanelID: 10}
+	orphans, rb, panel, err := e.engine.PanelOrphans(context.Background())
+	if err != nil || rb != 2 || panel != 5 {
+		t.Fatalf("err=%v rb=%d panel=%d", err, rb, panel)
+	}
+	got := map[int64]bool{}
+	for _, o := range orphans {
+		got[o.ID] = true
+	}
+	if len(got) != 2 || !got[13] || !got[14] {
+		t.Fatalf("orphans %+v", orphans)
+	}
+
+	empty := newEnv(t)
+	if _, _, _, err := empty.engine.PanelOrphans(context.Background()); err == nil {
+		t.Fatal("no Rebecca users must refuse")
 	}
 }

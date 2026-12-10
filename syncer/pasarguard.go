@@ -416,6 +416,25 @@ func (c *PanelClient) ModifyUser(ctx context.Context, user PanelUser, in UserInp
 	return c.userCall(ctx, http.MethodPut, user, "", userPayload(in, false))
 }
 
+// DeleteUsers removes users from PasarGuard: one bulk call, or one call per
+// user on panels without the bulk route.
+func (c *PanelClient) DeleteUsers(ctx context.Context, users []PanelUser) error {
+	ids := make([]int64, len(users))
+	for i, u := range users {
+		ids[i] = u.ID
+	}
+	err := c.do(ctx, http.MethodPost, "/api/users/bulk/delete", map[string]any{"ids": ids}, nil)
+	if err == nil || !routeMissing(err) {
+		return err
+	}
+	for _, u := range users {
+		if err := c.userCall(ctx, http.MethodDelete, u, "", nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ResetUsage zeroes the user's traffic on PasarGuard.
 func (c *PanelClient) ResetUsage(ctx context.Context, user PanelUser) error {
 	return c.userCall(ctx, http.MethodPost, user, "/reset", nil)

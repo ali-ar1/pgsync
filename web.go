@@ -30,8 +30,11 @@ type monitor struct {
 	logs    []logLine     // newest last
 	total   syncer.Stats  // sums since start
 	ok, bad int
-	sub     *subWatch    // nil outside "run"
-	auto    *autoReplace // nil outside "run"
+	sub     *subWatch      // nil outside "run"
+	auto    *autoReplace   // nil outside "run"
+	engine  *syncer.Engine // for the cleanup page; nil outside "run"
+	syncMu  sync.Mutex     // held by a sync cycle and by a cleanup delete
+	cleanup cleanupState
 }
 
 // panelState is what save writes and load reads back.
@@ -361,6 +364,7 @@ func (m *monitor) handler(user, pass string) http.Handler {
 		m.logf("automatic replacement %s, %d hosts mapped", state, len(mapping))
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
+	m.cleanupHandlers(mux)
 	mux.HandleFunc("GET /sub", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = subFormTemplate.Execute(w, m.snapshot())
@@ -515,6 +519,8 @@ tr.err td{background:#fdecea}
 {{end}}</table>
 {{else if .Enabled}}<p>Waiting for the current 7-minute window to end.</p>{{end}}
 {{end}}
+
+<p><a href="/cleanup">PasarGuard cleanup</a> · delete PasarGuard users that are not in Rebecca</p>
 
 <h2>Recent cycles</h2>
 <table><tr><th>Time</th><th>Duration</th><th>Rebecca</th><th>Panel</th><th>Created</th><th>Adopted</th><th>Updated</th><th>Disabled</th><th>Resets</th><th>Usage</th><th>Errors</th><th>Result</th></tr>

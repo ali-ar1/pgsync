@@ -72,6 +72,7 @@ type Panel interface {
 	CreateUser(ctx context.Context, in UserInput) (PanelUser, error)
 	ModifyUser(ctx context.Context, user PanelUser, in UserInput) error
 	ResetUsage(ctx context.Context, user PanelUser) error
+	DeleteUsers(ctx context.Context, users []PanelUser) error
 }
 
 // Rebecca is the Rebecca database surface the engine needs.
