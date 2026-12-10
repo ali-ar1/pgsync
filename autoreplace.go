@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,6 +34,7 @@ func validMode(m string) bool { return m == modeHost || m == modeIP || m == mode
 type autoTarget struct {
 	Config int // 1-based
 	Mode   string
+	Names  []string // the config's names when it was saved; empty = follow the number only
 }
 
 // rebHost is one active Rebecca host (its values, in order).
@@ -76,23 +79,31 @@ func newAutoReplace(envPath string, v map[string]string, store hostStore, logf f
 		enabled: v[keyAutoReplace] == "1", mapping: parseAutoMap(v[keyAutoMap])}
 }
 
-// parseAutoMap reads "hostID:config[:mode],..."; mode defaults to host and
-// bad pairs are skipped.
+// parseAutoMap reads "hostID:config[:mode[:names]],..." (names: URL-escaped,
+// "|" separated); mode defaults to host and bad pairs are skipped.
 func parseAutoMap(s string) map[int64]autoTarget {
 	out := map[int64]autoTarget{}
 	for _, pair := range strings.Split(s, ",") {
 		parts := strings.Split(strings.TrimSpace(pair), ":")
-		if len(parts) < 2 || len(parts) > 3 {
+		if len(parts) < 2 || len(parts) > 4 {
 			continue
 		}
 		hostID, err1 := strconv.ParseInt(parts[0], 10, 64)
 		config, err2 := strconv.Atoi(parts[1])
 		mode := modeHost
-		if len(parts) == 3 {
+		if len(parts) >= 3 {
 			mode = parts[2]
 		}
+		var names []string
+		if len(parts) == 4 && parts[3] != "" {
+			for _, n := range strings.Split(parts[3], "|") {
+				if name, err := url.QueryUnescape(n); err == nil && name != "" {
+					names = append(names, name)
+				}
+			}
+		}
 		if err1 == nil && err2 == nil && hostID > 0 && config > 0 && validMode(mode) {
-			out[hostID] = autoTarget{Config: config, Mode: mode}
+			out[hostID] = autoTarget{Config: config, Mode: mode, Names: names}
 		}
 	}
 	return out
@@ -106,7 +117,12 @@ func formatAutoMap(m map[int64]autoTarget) string {
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	pairs := make([]string, len(ids))
 	for i, id := range ids {
-		pairs[i] = fmt.Sprintf("%d:%d:%s", id, m[id].Config, m[id].Mode)
+		t := m[id]
+		escaped := make([]string, len(t.Names))
+		for j, n := range t.Names {
+			escaped[j] = url.QueryEscape(n)
+		}
+		pairs[i] = fmt.Sprintf("%d:%d:%s:%s", id, t.Config, t.Mode, strings.Join(escaped, "|"))
 	}
 	return strings.Join(pairs, ",")
 }
@@ -141,6 +157,34 @@ func sameHostSet(a, b []string) bool {
 	return len(other) == len(set)
 }
 
+// followNames finds the config a mapping now points to: its saved number if
+// that config still carries one of the saved names, otherwise the config
+// that does. ok is false when no config carries any of the names.
+func followNames(t autoTarget, configs []configStat) (index int, ok bool) {
+	if len(t.Names) == 0 {
+		return t.Config, true
+	}
+	has := func(c configStat) bool {
+		for _, n := range c.Names {
+			if slices.Contains(t.Names, n) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, c := range configs {
+		if c.Index == t.Config && has(c) {
+			return t.Config, true
+		}
+	}
+	for _, c := range configs {
+		if has(c) {
+			return c.Index, true
+		}
+	}
+	return 0, false
+}
+
 func splitList(s string) []string {
 	if s == "" {
 		return nil
@@ -160,6 +204,7 @@ func (a *autoReplace) apply(ctx context.Context, w subWindowView) {
 	for _, c := range w.Configs {
 		configs[c.Index] = c
 	}
+	moved := map[int64]int{} // host id -> new config number
 	var results []autoResult
 	hosts, err := a.store.ActiveHosts(ctx)
 	if err != nil {
@@ -189,6 +234,19 @@ func (a *autoReplace) apply(ctx context.Context, w subWindowView) {
 			continue
 		}
 		var parts []string
+		index, ok := followNames(target, w.Configs)
+		if !ok {
+			// Every name changed: do nothing rather than guess.
+			r.Status = fmt.Sprintf("names of config #%d not found in this window; left unchanged", target.Config)
+			results = append(results, r)
+			continue
+		}
+		if index != target.Config {
+			parts = append(parts, fmt.Sprintf("followed its name from #%d to #%d", target.Config, index))
+			moved[id] = index
+			target.Config = index
+			r.Config = index
+		}
 		check := func(label, field string, have, want []string, after *string) {
 			switch {
 			case len(want) == 0:
@@ -219,7 +277,24 @@ func (a *autoReplace) apply(ctx context.Context, w subWindowView) {
 	a.mu.Lock()
 	a.last, a.results = time.Now(), results
 	a.window = w.Start.Format("2006-01-02 15:04:05") + " → " + w.End.Format("15:04:05")
+	var save string
+	if len(moved) > 0 {
+		next := make(map[int64]autoTarget, len(a.mapping)) // copy: readers hold the old map
+		for id, t := range a.mapping {
+			if n, ok := moved[id]; ok {
+				t.Config = n
+			}
+			next[id] = t
+		}
+		a.mapping = next
+		save = formatAutoMap(next)
+	}
 	a.mu.Unlock()
+	if save != "" {
+		if err := updateEnv(a.envPath, map[string]string{keyAutoMap: save}); err != nil {
+			a.logf("automatic replacement: save followed config numbers failed: %v", err)
+		}
+	}
 }
 
 type autoView struct {

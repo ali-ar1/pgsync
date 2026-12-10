@@ -216,6 +216,7 @@ type autoRow struct {
 	CurrentAddrs string // addresses (IPs) now
 	Config       int    // 0 = not mapped
 	Mode         string // host | ip | both
+	Names        []string
 }
 
 func basicAuth(user, pass string, next http.Handler) http.Handler {
@@ -230,6 +231,27 @@ func basicAuth(user, pass string, next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// configNames is the names config #index carries now (current window, else
+// the previous one), which automatic replacement follows if the order changes.
+func (m *monitor) configNames(index int) []string {
+	if m.sub == nil {
+		return nil
+	}
+	s := m.sub.snapshot(time.Now())
+	windows := []subWindowView{s.Cur}
+	if s.Prev != nil {
+		windows = append(windows, *s.Prev)
+	}
+	for _, w := range windows {
+		for _, c := range w.Configs {
+			if c.Index == index && len(c.Names) > 0 {
+				return c.Names
+			}
+		}
+	}
+	return nil
 }
 
 // sameOrigin refuses cross-site posts: the browser sends basic auth on any
@@ -275,7 +297,7 @@ func (m *monitor) handler(user, pass string) http.Handler {
 				t.Mode = modeHost
 			}
 			page.Hosts = append(page.Hosts, autoRow{ID: h.ID, Remark: h.Remark, Current: strings.Join(h.Hosts, ","),
-				CurrentAddrs: strings.Join(h.Addrs, ","), Config: t.Config, Mode: t.Mode})
+				CurrentAddrs: strings.Join(h.Addrs, ","), Config: t.Config, Mode: t.Mode, Names: t.Names})
 		}
 		if m.sub != nil {
 			page.Configs = m.sub.snapshot(time.Now()).Cur.Configs
@@ -316,8 +338,17 @@ func (m *monitor) handler(user, pass string) http.Handler {
 				http.Error(w, fmt.Sprintf("bad mode %q for host %s", mode, idText), http.StatusBadRequest)
 				return
 			}
-			mapping[id] = autoTarget{Config: config, Mode: mode}
+			mapping[id] = autoTarget{Config: config, Mode: mode, Names: m.configNames(config)}
 		}
+		m.auto.mu.Lock()
+		for id, t := range mapping {
+			// No names seen for that number yet: keep the ones saved before for it.
+			if old, ok := m.auto.mapping[id]; ok && len(t.Names) == 0 && old.Config == t.Config {
+				t.Names = old.Names
+				mapping[id] = t
+			}
+		}
+		m.auto.mu.Unlock()
 		enabled := r.PostFormValue("enabled") == "1"
 		if err := m.auto.set(enabled, mapping); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -482,7 +513,7 @@ tr.err td{background:#fdecea}
 <table><tr><th>Rebecca host</th><th>Config #</th><th>Replaces</th><th>Result</th><th>Hosts now</th><th>IPs now</th></tr>
 {{range .Results}}<tr{{if autoBad .Status}} class="err"{{end}}><td>{{if .HostID}}{{.HostID}} · {{.Remark}}{{end}}</td><td>{{if .Config}}{{.Config}}{{end}}</td><td>{{.Mode}}</td><td>{{.Status}}</td><td><small>{{.Hosts}}</small></td><td><small>{{.Addrs}}</small></td></tr>
 {{end}}</table>
-{{else if .Enabled}}<p>Waiting for the current 8-minute window to end.</p>{{end}}
+{{else if .Enabled}}<p>Waiting for the current 7-minute window to end.</p>{{end}}
 {{end}}
 
 <h2>Recent cycles</h2>
@@ -544,7 +575,7 @@ table{width:100%;border-collapse:collapse}th,td{padding:6px 8px;border-bottom:1p
 input[type=number]{width:70px;padding:4px}button{font:inherit;padding:4px 10px;cursor:pointer}.bad{color:#c62828}small{color:#555;word-break:break-all}</style>
 </head><body>
 <h2>Automatic replacement</h2>
-<p>When an 8-minute window ends, every Rebecca host below that has a config number gets the Host values (Host), the addresses (IP only) or both (IP + Host) that config used in the window. If even one value differs, Rebecca's list is replaced; if they match, nothing changes. A config with nothing in a window never empties a Rebecca host.</p>
+<p>When a 7-minute window ends, every Rebecca host below that has a config number gets the Host values (Host), the addresses (IP only) or both (IP + Host) that config used in the window. If even one value differs, Rebecca's list is replaced; if they match, nothing changes. A config with nothing in a window never empties a Rebecca host. On save, the names of each chosen config are kept: if the order in the subscription changes, the number follows the name; if none of the names are found, nothing is changed.</p>
 {{if .Err}}<p class="bad"><b>Could not read Rebecca hosts:</b> {{.Err}}</p>{{end}}
 <form method="post" action="/auto">
 <p><label><input type="checkbox" name="enabled" value="1"{{if .Enabled}} checked{{end}}> <b>Automatic replacement on</b></label></p>
@@ -554,7 +585,8 @@ input[type=number]{width:70px;padding:4px}button{font:inherit;padding:4px 10px;c
 <span class="pick"{{if not .Config}} hidden{{end}}><input type="number" min="1" name="map{{.ID}}" value="{{if .Config}}{{.Config}}{{end}}"> <button type="button" class="rm" title="remove">×</button>
 <br><label><input type="radio" name="mode{{.ID}}" value="host"{{if eq .Mode "host"}} checked{{end}}> Host</label>
 <label><input type="radio" name="mode{{.ID}}" value="ip"{{if eq .Mode "ip"}} checked{{end}}> IP only</label>
-<label><input type="radio" name="mode{{.ID}}" value="both"{{if eq .Mode "both"}} checked{{end}}> IP + Host</label></span>
+<label><input type="radio" name="mode{{.ID}}" value="both"{{if eq .Mode "both"}} checked{{end}}> IP + Host</label>
+{{if .Names}}<br><small>follows: {{range $i, $n := .Names}}{{if $i}} · {{end}}{{$n}}{{end}}</small>{{end}}</span>
 </td></tr>
 {{else}}<tr><td colspan="4">no active hosts</td></tr>{{end}}</table>
 <p><button type="submit">Save</button> &nbsp;<a href="/">back</a></p>
@@ -585,7 +617,7 @@ var subFormTemplate = template.Must(template.New("sub").Funcs(template.FuncMap{"
 <style>body{font:14px system-ui,sans-serif;max-width:700px;margin:40px auto;padding:0 20px}input{width:100%;padding:8px;font:inherit;box-sizing:border-box}button{margin-top:10px;padding:8px 16px;font:inherit}</style>
 </head><body>
 <h2>Subscriptions to monitor</h2>
-<p>Subscription 1 is fetched every 20 seconds, 2 every 30, 3 every 40 and 4 every 50; config hosts of all of them are counted together per 8-minute window. Changing any closes the current window (kept in history) and starts a new one. Leave a field empty to turn it off.</p>
+<p>Subscription 1 is fetched every 20 seconds, 2 every 30, 3 every 40 and 4 every 50; config hosts of all of them are counted together per 7-minute window. Changing any closes the current window (kept in history) and starts a new one. Leave a field empty to turn it off.</p>
 <form method="post" action="/sub">
 {{with .Sub}}{{range $i, $u := .URLs}}<p><label for="url{{inc $i}}">Subscription {{inc $i}}</label>
 <input id="url{{inc $i}}" name="url{{inc $i}}" type="url" value="{{$u}}" placeholder="https://panel.example/sub/..."></p>

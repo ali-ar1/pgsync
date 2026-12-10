@@ -42,7 +42,7 @@ func (f *fakeHosts) SetValues(_ context.Context, id int64, field string, values 
 
 func TestAutoMapRoundTrip(t *testing.T) {
 	m := parseAutoMap(" 12:2, 3:9:ip ,bad, 4:0, x:1, 7:1:both, 8:1:nope")
-	if formatAutoMap(m) != "3:9:ip,7:1:both,12:2:host" {
+	if formatAutoMap(m) != "3:9:ip:,7:1:both:,12:2:host:" {
 		t.Fatalf("map %v -> %q", m, formatAutoMap(m))
 	}
 }
@@ -55,7 +55,7 @@ func TestAutoReplaceApply(t *testing.T) {
 	}}
 	var logged []string
 	a := &autoReplace{store: store, enabled: true, logf: func(f string, args ...any) { logged = append(logged, f) },
-		mapping: map[int64]autoTarget{1: {1, modeHost}, 2: {2, modeHost}, 3: {9, modeHost}, 4: {1, modeHost}}}
+		mapping: map[int64]autoTarget{1: {Config: 1, Mode: modeHost}, 2: {Config: 2, Mode: modeHost}, 3: {Config: 9, Mode: modeHost}, 4: {Config: 1, Mode: modeHost}}}
 	w := subWindowView{Start: time.Now(), End: time.Now(), Configs: []configStat{
 		{Index: 1, Copy: "a.example,b.example"},
 		{Index: 2, Copy: "a.example,b.example,c.example"},
@@ -123,7 +123,7 @@ func TestAutoPageSavesSettings(t *testing.T) {
 	if code := post(url.Values{"enabled": {"1"}, "map5": {"3"}, "mode5": {"ip"}, "map6": {""}}); code != http.StatusSeeOther {
 		t.Fatalf("save: %d", code)
 	}
-	if v, _ := syncer.ReadEnvFile(envPath); v[keyAutoReplace] != "1" || v[keyAutoMap] != "5:3:ip" || v["PG_URL"] != "x" {
+	if v, _ := syncer.ReadEnvFile(envPath); v[keyAutoReplace] != "1" || v[keyAutoMap] != "5:3:ip:" || v["PG_URL"] != "x" {
 		t.Fatalf("env %v", v)
 	}
 	if s := m.snapshot(); s.Auto == nil || !s.Auto.Enabled || s.Auto.Mapped != 1 {
@@ -162,7 +162,7 @@ func TestAutoReplaceIPModes(t *testing.T) {
 		2: {ID: 2, Hosts: []string{"old.example"}, Addrs: []string{"1.1.1.1"}},
 	}}
 	a := &autoReplace{store: store, enabled: true, logf: func(string, ...any) {},
-		mapping: map[int64]autoTarget{1: {1, modeIP}, 2: {1, modeBoth}}}
+		mapping: map[int64]autoTarget{1: {Config: 1, Mode: modeIP}, 2: {Config: 1, Mode: modeBoth}}}
 	w := subWindowView{Configs: []configStat{{Index: 1, Copy: "h.example", Addrs: "2.2.2.2,3.3.3.3"}}}
 	a.apply(context.Background(), w)
 	if strings.Join(store.hosts[1].Addrs, ",") != "2.2.2.2,3.3.3.3" || store.hosts[1].Hosts[0] != "h.example" {
@@ -176,6 +176,51 @@ func TestAutoReplaceIPModes(t *testing.T) {
 		got[r.HostID] = r.Status
 	}
 	if got[1] != "ip: replaced" || got[2] != "host: replaced · ip: replaced" {
+		t.Fatalf("results %v", got)
+	}
+}
+
+func TestAutoMapKeepsNames(t *testing.T) {
+	in := map[int64]autoTarget{5: {Config: 2, Mode: modeBoth, Names: []string{"🇩🇪Germany•sr33", "a:b,c|d"}}}
+	out := parseAutoMap(formatAutoMap(in))
+	if got := out[5]; got.Config != 2 || got.Mode != modeBoth || strings.Join(got.Names, "#") != "🇩🇪Germany•sr33#a:b,c|d" {
+		t.Fatalf("round trip %+v from %q", got, formatAutoMap(in))
+	}
+}
+
+func TestAutoReplaceFollowsNames(t *testing.T) {
+	envPath := newTestEnv(t)
+	store := &fakeHosts{hosts: map[int64]*rebHost{
+		1: {ID: 1, Hosts: []string{"old.example"}},
+		2: {ID: 2, Hosts: []string{"keep.example"}},
+		3: {ID: 3, Hosts: []string{"same.example"}},
+	}}
+	a := &autoReplace{envPath: envPath, store: store, enabled: true, logf: func(string, ...any) {}, mapping: map[int64]autoTarget{
+		1: {Config: 2, Mode: modeHost, Names: []string{"DE sr33"}}, // moved from #2 to #4
+		2: {Config: 3, Mode: modeHost, Names: []string{"gone"}},    // every name changed
+		3: {Config: 1, Mode: modeHost, Names: []string{"FI sr5"}},  // still in place
+	}}
+	w := subWindowView{Configs: []configStat{
+		{Index: 1, Names: []string{"FI sr5"}, Copy: "same.example"},
+		{Index: 2, Names: []string{"NL sr1"}, Copy: "wrong.example"},
+		{Index: 3, Names: []string{"new name"}, Copy: "other.example"},
+		{Index: 4, Names: []string{"user X", "DE sr33"}, Copy: "de.example"},
+	}}
+	a.apply(context.Background(), w)
+	if store.hosts[1].Hosts[0] != "de.example" || store.hosts[2].Hosts[0] != "keep.example" || store.hosts[3].Hosts[0] != "same.example" {
+		t.Fatalf("hosts %+v %+v %+v", store.hosts[1], store.hosts[2], store.hosts[3])
+	}
+	if a.mapping[1].Config != 4 || a.mapping[2].Config != 3 {
+		t.Fatalf("mapping %+v", a.mapping)
+	}
+	if v, _ := syncer.ReadEnvFile(envPath); !strings.Contains(v[keyAutoMap], "1:4:host:DE+sr33") {
+		t.Fatalf("followed number not saved: %q", v[keyAutoMap])
+	}
+	got := map[int64]string{}
+	for _, r := range a.snapshot().Results {
+		got[r.HostID] = r.Status
+	}
+	if !strings.Contains(got[1], "from #2 to #4") || !strings.Contains(got[2], "not found") || got[3] != "host: ok" {
 		t.Fatalf("results %v", got)
 	}
 }

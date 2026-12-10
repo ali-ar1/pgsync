@@ -30,8 +30,8 @@ const (
 	subSlots    = 4
 	subEvery    = 20 * time.Second // subscription 1; each next one subStep later
 	subStep     = 10 * time.Second
-	subWindow   = 8 * time.Minute
-	keepWindows = 50 // about 6.5 hours; the oldest is dropped when the 51st closes
+	subWindow   = 7 * time.Minute
+	keepWindows = 50 // about 6 hours; the oldest is dropped when the 51st closes
 	maxSubBody  = 5 << 20
 	showHosts   = 40 // hosts listed per config in the panel
 )
@@ -71,7 +71,7 @@ type subSource struct {
 	LastErr     string `json:",omitempty"`
 }
 
-// subWindowView is one 8-minute window, ready to show.
+// subWindowView is one 7-minute window, ready to show.
 type subWindowView struct {
 	Start, End time.Time
 	Sources    [subSlots]subSource
