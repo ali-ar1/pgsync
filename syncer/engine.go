@@ -533,8 +533,9 @@ func (e *Engine) runTask(ctx context.Context, t *task) {
 }
 
 // PanelOrphans returns the PasarGuard users that belong to no current
-// (not deleted) Rebecca user: not tied to one by saved state, not under one
-// of its names, and not carrying its UUID. Nothing is changed.
+// (not deleted) Rebecca user: not tied to one by saved state, not carrying
+// its UUID, and (for a Rebecca user not tied to any account yet) not under
+// one of its names. Nothing is changed.
 func (e *Engine) PanelOrphans(ctx context.Context) (orphans []PanelUser, rebeccaUsers, panelUsers int, err error) {
 	rbUsers, err := e.Rebecca.ListUsers(ctx)
 	if err != nil {
@@ -554,12 +555,19 @@ func (e *Engine) PanelOrphans(ctx context.Context) (orphans []PanelUser, rebecca
 	keepID := map[int64]bool{}
 	keepName := map[string]bool{}
 	keepUUID := map[string]bool{}
+	exists := make(map[int64]bool, len(all))
+	for _, pu := range all {
+		exists[pu.ID] = true
+	}
 	for _, rb := range rbUsers {
-		if st, ok := states[rb.ID]; ok && st.PanelID > 0 {
+		if st, ok := states[rb.ID]; ok && st.PanelID > 0 && exists[st.PanelID] {
+			// Tied to one account: its names no longer protect others, e.g. the
+			// old account of a user deleted and re-created with the same name.
 			keepID[st.PanelID] = true
-		}
-		for _, name := range PanelUsernames(rb) {
-			keepName[strings.ToLower(name)] = true
+		} else {
+			for _, name := range PanelUsernames(rb) {
+				keepName[strings.ToLower(name)] = true
+			}
 		}
 		if id, ok := normalizeUUID(rb.UUID); ok {
 			keepUUID[id] = true

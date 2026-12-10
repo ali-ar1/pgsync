@@ -652,3 +652,21 @@ func TestPanelOrphans(t *testing.T) {
 		t.Fatal("no Rebecca users must refuse")
 	}
 }
+
+func TestPanelOrphansRecreatedUser(t *testing.T) {
+	e := newEnv(t, alice())                                                                     // re-created: new id 1, new UUID A, tied to "aalicea"
+	e.panel.users[5] = &PanelUser{ID: 5, Username: "alice", Status: "disabled", VlessID: uuidB} // the old account
+	e.panel.users[6] = &PanelUser{ID: 6, Username: "aalicea", Status: "active", VlessID: uuidA}
+	e.state.rows[1] = State{RebeccaID: 1, PanelID: 6}
+	orphans, _, _, err := e.engine.PanelOrphans(context.Background())
+	if err != nil || len(orphans) != 1 || orphans[0].ID != 5 {
+		t.Fatalf("err=%v orphans=%+v", err, orphans)
+	}
+
+	// Not tied yet (e.g. before its first sync): its names still protect.
+	delete(e.state.rows, 1)
+	orphans, _, _, err = e.engine.PanelOrphans(context.Background())
+	if err != nil || len(orphans) != 0 {
+		t.Fatalf("untied: err=%v orphans=%+v", err, orphans)
+	}
+}
