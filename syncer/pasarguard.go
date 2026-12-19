@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -26,8 +27,9 @@ type PanelClient struct {
 
 	mu           sync.Mutex
 	token        string
-	legacyRoutes atomic.Bool // panel only has username-based user routes
-	noSort       atomic.Bool // panel rejected the sort parameter
+	legacyRoutes atomic.Bool  // panel only has username-based user routes
+	noSort       atomic.Bool  // panel rejected the sort parameter
+	slowPage     atomic.Int64 // smaller page size learned after a timeout (0 = PageSize)
 }
 
 // APIError is a non-2xx answer from PasarGuard.
@@ -234,11 +236,17 @@ func formatExpire(unix int64) any {
 	return time.Unix(unix, 0).UTC().Format("2006-01-02T15:04:05Z")
 }
 
+// minPage is the smallest page ListUsers shrinks to on timeouts.
+const minPage = 50
+
 // ListUsers pages through every PasarGuard user.
 func (c *PanelClient) ListUsers(ctx context.Context) ([]PanelUser, error) {
 	pageSize := c.PageSize
 	if pageSize <= 0 {
 		pageSize = 500
+	}
+	if learned := int(c.slowPage.Load()); learned > 0 {
+		pageSize = learned
 	}
 	var all []PanelUser
 	seen := map[int64]bool{}
@@ -262,6 +270,14 @@ func (c *PanelClient) ListUsers(ctx context.Context) ([]PanelUser, error) {
 			(apiErr.Status == http.StatusBadRequest || apiErr.Status == http.StatusUnprocessableEntity) {
 			c.noSort.Store(true) // older panel: list unsorted as before
 			err = c.do(ctx, http.MethodGet, path, nil, &page)
+		}
+		var netErr net.Error
+		if err != nil && pageSize > minPage && errors.As(err, &netErr) && netErr.Timeout() && ctx.Err() == nil {
+			// A slow panel can't build a big page in time: retry this page smaller.
+			pageSize = max(pageSize/2, minPage)
+			c.slowPage.Store(int64(pageSize))
+			offset -= pageSize // the loop step adds it back: same offset, smaller page
+			continue
 		}
 		if err != nil {
 			return nil, err

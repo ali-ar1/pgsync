@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakeServer struct {
@@ -256,5 +257,51 @@ func TestDeriveUUID(t *testing.T) {
 	}
 	if got := DeriveUUID("", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"); got != "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" {
 		t.Fatalf("dashed key: %s", got)
+	}
+}
+
+func TestListUsersShrinksPagesOnTimeout(t *testing.T) {
+	var mu sync.Mutex
+	var limits []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/admin/token" {
+			fmt.Fprint(w, `{"access_token":"t"}`)
+			return
+		}
+		limit := r.URL.Query().Get("limit")
+		mu.Lock()
+		limits = append(limits, limit)
+		mu.Unlock()
+		if limit != "125" { // too slow for big pages
+			time.Sleep(300 * time.Millisecond)
+		}
+		var start, n int
+		fmt.Sscan(r.URL.Query().Get("offset"), &start)
+		fmt.Sscan(limit, &n)
+		var users []string
+		for i := start; i < start+n && i < 300; i++ {
+			users = append(users, fmt.Sprintf(`{"id":%d,"username":"u%d"}`, i+1, i))
+		}
+		fmt.Fprintf(w, `{"users":[%s],"total":300}`, strings.Join(users, ","))
+	}))
+	defer srv.Close()
+	c := NewPanelClient(srv.URL, "a", "b")
+	c.HTTP.Timeout = 100 * time.Millisecond
+	users, err := c.ListUsers(context.Background())
+	if err != nil || len(users) != 300 {
+		t.Fatalf("err=%v n=%d", err, len(users))
+	}
+	if c.slowPage.Load() != 125 {
+		t.Fatalf("learned page %d", c.slowPage.Load())
+	}
+	mu.Lock()
+	limits = nil
+	mu.Unlock()
+	_, err = c.ListUsers(context.Background())
+	mu.Lock()
+	first := limits[0]
+	mu.Unlock()
+	if err != nil || first != "125" {
+		t.Fatalf("next call did not start small: %v %v", err, first)
 	}
 }
