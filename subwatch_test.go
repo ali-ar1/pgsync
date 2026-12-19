@@ -245,4 +245,16 @@ func TestSubConfigsNumberedPerPanel(t *testing.T) {
 	if v, _ := syncer.ReadEnvFile(envPath); v["SUB_PANEL_2"] != "2" {
 		t.Fatalf("env %v", v)
 	}
+	if err := w.setEvery([subSlots]int{0, 0, 0, 2000}); err == nil {
+		t.Fatal("2000 minutes accepted")
+	}
+	if err := w.setEvery([subSlots]int{0, 0, 0, 60}); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := syncer.ReadEnvFile(envPath); v["SUB_EVERY_4"] != "60" || v["SUB_EVERY_1"] != "" || w.snapshot(t0).Every[3] != 60 {
+		t.Fatalf("every not saved: %v", v)
+	}
+	if nextWait(3, 60, false) != time.Hour || nextWait(3, 60, true) != subInterval(3) || nextWait(0, 0, false) != subInterval(0) {
+		t.Fatal("nextWait")
+	}
 }

@@ -206,14 +206,16 @@ func splitList(s string) []string {
 // apply checks every mapped Rebecca host against the window that just ended.
 func (a *autoReplace) apply(ctx context.Context, w subWindowView) {
 	a.mu.Lock()
-	enabled, mapping := a.enabled, a.mapping
+	enabled, mapping, prev := a.enabled, a.mapping, a.results
 	a.mu.Unlock()
 	if !enabled || len(mapping) == 0 {
 		return
 	}
 	configs := map[int]configStat{}
+	fetched := map[int]bool{} // panels whose subscription answered in this window
 	for _, c := range w.Configs {
 		configs[cfgKey(c.Panel, c.Index)] = c
+		fetched[max(c.Panel, 1)] = true
 	}
 	moved := map[int64]int{} // host id -> new config number
 	var results []autoResult
@@ -241,6 +243,17 @@ func (a *autoReplace) apply(ctx context.Context, w subWindowView) {
 			Hosts: strings.Join(h.Hosts, ","), Addrs: strings.Join(h.Addrs, ",")}
 		if !found {
 			r.Status = "host not found or disabled in Rebecca"
+			results = append(results, r)
+			continue
+		}
+		if !fetched[max(target.Panel, 1)] {
+			// A slow or hourly subscription gave nothing yet: change nothing, keep its last result.
+			r.Status = "subscription of this panel not fetched in this window; left unchanged"
+			for _, p := range prev {
+				if p.HostID == id {
+					r = p
+				}
+			}
 			results = append(results, r)
 			continue
 		}

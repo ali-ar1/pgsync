@@ -241,4 +241,15 @@ func TestAutoReplaceFollowsOnlyItsPanel(t *testing.T) {
 	if m := parseAutoMap(formatAutoMap(a.mapping)); m[1].Panel != 2 || m[1].Config != 3 {
 		t.Fatalf("panel not kept in settings: %+v", m[1])
 	}
+	// A window where panel 2's subscription gave nothing changes nothing and keeps the last result.
+	before := a.snapshot().Results[0].Status
+	a.apply(context.Background(), subWindowView{Configs: []configStat{{Panel: 1, Index: 1, Names: []string{"DE"}, Copy: "panel1.example"}}})
+	if store.hosts[1].Hosts[0] != "panel2.example" || a.snapshot().Results[0].Status != before {
+		t.Fatalf("unfetched panel: hosts %v results %+v", store.hosts[1].Hosts, a.snapshot().Results)
+	}
+	a.results = nil
+	a.apply(context.Background(), subWindowView{})
+	if r := a.snapshot().Results; len(r) != 1 || !strings.Contains(r[0].Status, "not fetched") {
+		t.Fatalf("first window without panel 2: %+v", r)
+	}
 }

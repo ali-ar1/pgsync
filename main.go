@@ -475,6 +475,9 @@ func run(ctx context.Context, envPath string, mode string) error {
 		}
 		mon.sub = newSubWatch(envPath, urls, panels, time.Now())
 		mon.sub.panelName = mon.pool.name
+		for i, key := range subEveryKeys {
+			mon.sub.every[i], _ = strconv.Atoi(v[key])
+		}
 		statePath := filepath.Join(filepath.Dir(envPath), "panel_state.json")
 		mon.load(statePath, time.Now())
 		defer func() {

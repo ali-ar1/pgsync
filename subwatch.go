@@ -42,6 +42,9 @@ const (
 var subKeys = [subSlots]string{keySubURL, keySubURL2, keySubURL3, keySubURL4}
 var subPanelKeys = [subSlots]string{"SUB_PANEL_1", "SUB_PANEL_2", "SUB_PANEL_3", "SUB_PANEL_4"}
 
+// subEveryKeys hold the minutes between fetches of each slot; empty = subInterval.
+var subEveryKeys = [subSlots]string{"SUB_EVERY_1", "SUB_EVERY_2", "SUB_EVERY_3", "SUB_EVERY_4"}
+
 // Configs are numbered per panel: the subscriptions of one panel share
 // numbers, another panel has its own. cfgKey packs both into one map key.
 const panelKey = 1_000_000
@@ -113,6 +116,7 @@ type subWatch struct {
 	histPath  string
 	urls      [subSlots]string
 	panels    [subSlots]int // panel of each slot
+	every     [subSlots]int // minutes between fetches of each slot, 0 = subInterval
 	cur       subWindowView
 	configs   map[int]*configAgg
 	history   []subWindowView // newest last
@@ -367,6 +371,34 @@ func (w *subWatch) setURLs(urls [subSlots]string, panels [subSlots]int, now time
 	return true, nil
 }
 
+// setEvery saves the minutes between fetches of each slot (0 = default).
+// A slot picks up a new value after its current wait.
+func (w *subWatch) setEvery(every [subSlots]int) error {
+	set := map[string]string{}
+	for i, key := range subEveryKeys {
+		if every[i] < 0 || every[i] > 24*60 {
+			return fmt.Errorf("subscription %d: minutes must be 0-1440", i+1)
+		}
+		set[key] = ""
+		if every[i] > 0 {
+			set[key] = strconv.Itoa(every[i])
+		}
+	}
+	w.mu.Lock()
+	same := every == w.every
+	w.mu.Unlock()
+	if same {
+		return nil
+	}
+	if err := updateEnv(w.envPath, set); err != nil {
+		return err
+	}
+	w.mu.Lock()
+	w.every = every
+	w.mu.Unlock()
+	return nil
+}
+
 func (w *subWatch) nameOf(panel int) string {
 	if w.panelName != nil {
 		return w.panelName(panel)
@@ -377,6 +409,7 @@ func (w *subWatch) nameOf(panel int) string {
 type subSnapshot struct {
 	URLs    [subSlots]string
 	Panels  [subSlots]int
+	Every   [subSlots]int
 	On      bool
 	Cur     subWindowView
 	EndsIn  string
@@ -387,7 +420,7 @@ type subSnapshot struct {
 func (w *subWatch) snapshot(now time.Time) subSnapshot {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	s := subSnapshot{URLs: w.urls, Panels: w.panels, Cur: w.view(),
+	s := subSnapshot{URLs: w.urls, Panels: w.panels, Every: w.every, Cur: w.view(),
 		EndsIn: (subWindow - now.Sub(w.cur.Start)).Round(time.Second).String()}
 	for _, u := range w.urls {
 		s.On = s.On || u != ""
@@ -482,16 +515,24 @@ func (w *subWatch) loop(ctx context.Context, logf func(string, ...any)) {
 // subscriptions are not fetched at the same moment.
 func subInterval(slot int) time.Duration { return subEvery + time.Duration(slot)*subStep }
 
+// nextWait is the wait after a fetch: a slot with its own minutes waits that
+// long after a success, but a failure is retried at subInterval until one succeeds.
+func nextWait(slot, every int, failed bool) time.Duration {
+	if every > 0 && !failed {
+		return time.Duration(every) * time.Minute
+	}
+	return subInterval(slot)
+}
+
 // loopSlot fetches one subscription. Errors are logged only when they start
 // or stop, not on every fetch.
 func (w *subWatch) loopSlot(ctx context.Context, slot int, logf func(string, ...any)) {
-	ticker := time.NewTicker(subInterval(slot))
-	defer ticker.Stop()
 	lastErr := ""
 	for {
 		w.mu.Lock()
-		u := w.urls[slot]
+		u, every := w.urls[slot], w.every[slot]
 		w.mu.Unlock()
+		wait := subInterval(slot)
 		if u != "" {
 			r := &fetchResult{}
 			r.configs, r.err = w.fetch(ctx, u)
@@ -509,11 +550,12 @@ func (w *subWatch) loopSlot(ctx context.Context, slot int, logf func(string, ...
 				logf("subscription %d fetch ok again (%d configs)", slot+1, len(r.configs))
 				lastErr = ""
 			}
+			wait = nextWait(slot, every, r.err != nil)
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-time.After(wait):
 		}
 	}
 }

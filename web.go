@@ -426,6 +426,21 @@ func (m *monitor) handler(user, pass string) http.Handler {
 				return
 			}
 		}
+		var every [subSlots]int
+		for i := range every {
+			if raw := strings.TrimSpace(r.PostFormValue(fmt.Sprintf("every%d", i+1))); raw != "" {
+				n, err := strconv.Atoi(raw)
+				if err != nil {
+					http.Error(w, fmt.Sprintf("subscription %d: minutes must be a number", i+1), http.StatusBadRequest)
+					return
+				}
+				every[i] = n
+			}
+		}
+		if err := m.sub.setEvery(every); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		changed, err := m.sub.setURLs(urls, panels, time.Now())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -659,10 +674,11 @@ var subFormTemplate = template.Must(template.New("sub").Funcs(template.FuncMap{"
 <style>body{font:14px system-ui,sans-serif;max-width:700px;margin:40px auto;padding:0 20px}input{width:100%;padding:8px;font:inherit;box-sizing:border-box}button{margin-top:10px;padding:8px 16px;font:inherit}</style>
 </head><body>
 <h2>Subscriptions to monitor</h2>
-<p>Subscription 1 is fetched every 20 seconds, 2 every 30, 3 every 40 and 4 every 50; each belongs to a PasarGuard panel; the subscriptions of the same panel are counted together per 7-minute window (config numbers per panel). Changing any closes the current window (kept in history) and starts a new one. Leave a field empty to turn it off.</p>
+<p>Subscription 1 is fetched every 20 seconds, 2 every 30, 3 every 40 and 4 every 50; each belongs to a PasarGuard panel; the subscriptions of the same panel are counted together per 7-minute window (config numbers per panel). Changing any closes the current window (kept in history) and starts a new one. Leave a field empty to turn it off. Minutes: fetch that subscription only that often (e.g. 60 for a slow panel); a failed fetch is retried at its normal 20–50 second pace until one succeeds, and automatic replacement leaves that panel's hosts unchanged in windows where it was not fetched.</p>
 <form method="post" action="/sub">
 {{$all := .PanelList}}{{with .Sub}}{{$sub := .}}{{range $i, $u := .URLs}}<p><label for="url{{inc $i}}">Subscription {{inc $i}}</label>
 <select name="panel{{inc $i}}">{{range $all}}<option value="{{.ID}}"{{if eq .ID (index $sub.Panels $i)}} selected{{end}}>{{.ID}} · {{if .Name}}{{.Name}}{{else}}{{.URL}}{{end}}</option>{{end}}</select>
-<input id="url{{inc $i}}" name="url{{inc $i}}" type="url" value="{{$u}}" placeholder="https://panel.example/sub/..."></p>
+<input id="url{{inc $i}}" name="url{{inc $i}}" type="url" value="{{$u}}" placeholder="https://panel.example/sub/...">
+<input name="every{{inc $i}}" type="number" min="0" max="1440" value="{{with index $sub.Every $i}}{{.}}{{end}}" placeholder="every N minutes (empty = default; a failed fetch is retried until one succeeds)"></p>
 {{end}}{{end}}<button type="submit">Save</button> &nbsp;<a href="/">back</a>
 </form></body></html>`))
