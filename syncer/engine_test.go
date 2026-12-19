@@ -706,3 +706,17 @@ func TestMaxCreatesSpreadsNewUsersOverCycles(t *testing.T) {
 		}
 	}
 }
+
+func TestNearDeadlineLeavesWorkForNextCycleButSavesState(t *testing.T) {
+	e := newEnv(t, RebeccaUser{ID: 1, Username: "u1", Status: "active", UUID: uuidA})
+	ctx, cancel := context.WithTimeout(context.Background(), tailReserve-time.Second)
+	defer cancel()
+	stats, err := e.engine.RunOnce(ctx)
+	if err != nil || stats.Skipped != 1 || stats.Errors != 0 || len(e.panel.users) != 0 {
+		t.Fatalf("err=%v stats=%+v panel=%d", err, stats, len(e.panel.users))
+	}
+	e.run(t)
+	if len(e.panel.users) != 1 {
+		t.Fatal("skipped user not created next cycle")
+	}
+}

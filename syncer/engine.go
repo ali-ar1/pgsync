@@ -311,7 +311,7 @@ func (e *Engine) RunOnce(ctx context.Context) (Stats, error) {
 			desired: UserInput{Status: "disabled", DataLimit: -1, Expire: -1}})
 	}
 
-	e.execute(ctx, tasks)
+	stats.Skipped += e.execute(ctx, tasks)
 
 	var save []State
 	for _, t := range tasks {
@@ -414,7 +414,20 @@ func (e *Engine) flushPending(ctx context.Context, states map[int64]State) error
 	return nil
 }
 
-func (e *Engine) execute(ctx context.Context, tasks []*task) {
+// tailReserve is the part of a cycle's deadline kept for saving state and
+// charging usage after the panel work; tasks not started by then wait.
+const tailReserve = 3 * time.Minute
+
+// execute runs the panel work and returns how many tasks it left for the
+// next cycle because the deadline was near (a slow panel must not cost the
+// state save, or the usage of every user, of the whole cycle).
+func (e *Engine) execute(ctx context.Context, tasks []*task) (skipped int) {
+	work := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		work, cancel = context.WithDeadline(ctx, deadline.Add(-tailReserve))
+		defer cancel()
+	}
 	workers := e.Opt.Concurrency
 	if workers <= 0 {
 		workers = 8
@@ -426,17 +439,27 @@ func (e *Engine) execute(ctx context.Context, tasks []*task) {
 		go func() {
 			defer wg.Done()
 			for t := range queue {
-				e.runTask(ctx, t)
+				e.runTask(work, t)
 			}
 		}()
 	}
 	for _, t := range tasks {
-		if t.create || t.modify || t.reset {
-			queue <- t
+		if !t.create && !t.modify && !t.reset {
+			continue
+		}
+		if work.Err() != nil { // select picks at random when both are ready
+			skipped++
+			continue
+		}
+		select {
+		case queue <- t:
+		case <-work.Done():
+			skipped++
 		}
 	}
 	close(queue)
 	wg.Wait()
+	return skipped
 }
 
 func conflict(err error) bool {

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -340,5 +341,26 @@ func TestListUsersOnGatewayThatHangsOnSortAndRejectsBigPages(t *testing.T) {
 	users, err := c.ListUsers(context.Background())
 	if err != nil || len(users) != 54 || !c.noSort.Load() {
 		t.Fatalf("err=%v n=%d noSort=%v page=%d", err, len(users), c.noSort.Load(), c.slowPage.Load())
+	}
+}
+
+// A gateway that hangs on HTTP/2 must still be reached: the client speaks HTTP/1.1.
+func TestPanelClientUsesHTTP1(t *testing.T) {
+	var proto atomic.Value
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proto.Store(r.Proto)
+		fmt.Fprint(w, `{"access_token":"t"}`)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	c := NewPanelClient(srv.URL, "a", "b")
+	tr := c.HTTP.Transport.(*http.Transport)
+	tr.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	if err := c.Login(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := proto.Load(); got != "HTTP/1.1" {
+		t.Fatalf("panel reached over %v", got)
 	}
 }

@@ -50,11 +50,18 @@ func (e *APIError) Error() string {
 
 // NewPanelClient builds a client with sane defaults.
 func NewPanelClient(baseURL, username, password string) *PanelClient {
+	// HTTP/1.1 only: some resellers' gateways answer one request per HTTP/2
+	// connection and leave the rest hanging; parallel requests then each get
+	// their own connection.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Protocols = new(http.Protocols)
+	transport.Protocols.SetHTTP1(true)
+	transport.MaxIdleConnsPerHost = 32
 	return &PanelClient{
 		BaseURL:  strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		Username: username,
 		Password: password,
-		HTTP:     &http.Client{Timeout: 60 * time.Second},
+		HTTP:     &http.Client{Timeout: 60 * time.Second, Transport: transport},
 		PageSize: 500,
 	}
 }
