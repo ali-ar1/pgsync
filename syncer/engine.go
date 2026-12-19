@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -33,6 +34,7 @@ type Engine struct {
 
 	mu        sync.Mutex
 	failUntil map[int64]time.Time // creation back-off per Rebecca user
+	noReset   atomic.Bool         // the panel refuses usage resets (403), learned on the first try
 }
 
 const createRetryAfter = 30 * time.Minute
@@ -294,6 +296,9 @@ func (e *Engine) RunOnce(ctx context.Context) (Stats, error) {
 		if pg.UsedTraffic > 0 && ((e.Opt.ResetAt > 0 && pg.UsedTraffic >= e.Opt.ResetAt) || pg.Status == "limited") {
 			t.reset = true
 		}
+		if e.noReset.Load() {
+			e.raiseInsteadOfReset(t, pg)
+		}
 		t.modify = needsModify(pg, t.desired)
 		tasks = append(tasks, t)
 	}
@@ -462,6 +467,26 @@ func (e *Engine) execute(ctx context.Context, tasks []*task) (skipped int) {
 	return skipped
 }
 
+func forbidden(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.Status == http.StatusForbidden
+}
+
+// raiseInsteadOfReset is for panels that refuse usage resets (resellers):
+// the user gets room by a higher data limit instead. Such panels accept a
+// renewal (new expire) only with a higher limit too, and a raised limit is
+// never lowered again.
+func (e *Engine) raiseInsteadOfReset(t *task, pg PanelUser) {
+	if t.reset = false; e.Opt.DataLimit <= 0 || t.desired.DataLimit < 0 {
+		return // unlimited, or an orphan being disabled
+	}
+	renew := t.desired.Expire > pg.Expire+60
+	if renew || pg.UsedTraffic >= e.Opt.ResetAt && e.Opt.ResetAt > 0 || pg.Status == "limited" || t.st.RebeccaUsedAfter > t.rb.UsedTraffic {
+		t.desired.DataLimit = max(t.desired.DataLimit, pg.UsedTraffic+e.Opt.DataLimit)
+	}
+	t.desired.DataLimit = max(t.desired.DataLimit, pg.DataLimit)
+}
+
 func conflict(err error) bool {
 	var apiErr *APIError
 	return errors.As(err, &apiErr) && apiErr.Status == http.StatusConflict
@@ -547,7 +572,13 @@ func (e *Engine) runTask(ctx context.Context, t *task) {
 		}
 	}
 	if t.reset && t.panel != nil {
-		if err := e.Panel.ResetUsage(ctx, *t.panel); err != nil {
+		if err := e.Panel.ResetUsage(ctx, *t.panel); forbidden(err) {
+			if !e.noReset.Swap(true) {
+				e.logf("the panel refuses usage resets; raising data limits instead")
+			}
+			e.raiseInsteadOfReset(t, *t.panel)
+			t.modify = needsModify(*t.panel, t.desired)
+		} else if err != nil {
 			t.failed = true
 			e.logf("reset usage of %q failed: %v", t.panel.Username, err)
 		} else {

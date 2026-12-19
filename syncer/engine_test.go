@@ -25,6 +25,7 @@ type fakePanel struct {
 	creates   []UserInput
 	modifies  []UserInput
 	resets    []int64
+	noReset   bool // refuses usage resets like a reseller panel
 }
 
 func newFakePanel() *fakePanel {
@@ -117,6 +118,9 @@ func (p *fakePanel) ResetUsage(_ context.Context, user PanelUser) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.resets = append(p.resets, user.ID)
+	if p.noReset {
+		return &APIError{Status: http.StatusForbidden, Body: `{"detail":"not available"}`}
+	}
 	if u := p.users[user.ID]; u != nil {
 		u.UsedTraffic = 0
 		if u.Status == "limited" {
@@ -718,5 +722,27 @@ func TestNearDeadlineLeavesWorkForNextCycleButSavesState(t *testing.T) {
 	e.run(t)
 	if len(e.panel.users) != 1 {
 		t.Fatal("skipped user not created next cycle")
+	}
+}
+
+// A reseller panel refuses resets and renewals that don't raise the limit:
+// the user is renewed with a higher limit, usage still counts once.
+func TestPanelWithoutResetGetsHigherLimitOnRenewal(t *testing.T) {
+	e := newEnv(t, alice())
+	e.panel.noReset = true
+	e.run(t)
+	e.panel.use("alice", 4*gb)
+	e.run(t)
+	e.rebecca.users[1].UsedTraffic = 0 // renewed in Rebecca: usage reset and a later expire
+	e.rebecca.users[1].Expire += 30 * 86400
+	stats := e.run(t)
+	u := e.panel.byName("alice")
+	if stats.Errors != 0 || u.DataLimit != 4*gb+300*gb || u.Expire != e.rebecca.users[1].Expire || u.UsedTraffic != 4*gb {
+		t.Fatalf("stats %+v user %+v", stats, u)
+	}
+	e.panel.use("alice", 1*gb)
+	stats = e.run(t)
+	if e.rebecca.users[1].UsedTraffic != 1*gb || stats.Modified != 0 || e.panel.byName("alice").DataLimit != 304*gb {
+		t.Fatalf("after renewal: rebecca %d stats %+v limit %d", e.rebecca.users[1].UsedTraffic, stats, e.panel.byName("alice").DataLimit)
 	}
 }
