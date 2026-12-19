@@ -126,7 +126,7 @@ func newSubWatch(envPath string, urls [subSlots]string, panels [subSlots]int, no
 		panels[i] = max(panels[i], 1)
 	}
 	w := &subWatch{envPath: envPath, histPath: filepath.Join(filepath.Dir(envPath), "sub_windows.json"),
-		urls: urls, panels: panels, client: &http.Client{Timeout: 10 * time.Second}}
+		urls: urls, panels: panels, client: &http.Client{Timeout: 30 * time.Second}} // some panels (resellers) are slow to render a subscription
 	if data, err := os.ReadFile(w.histPath); err == nil {
 		_ = json.Unmarshal(data, &w.history)
 	}
