@@ -14,10 +14,11 @@ import (
 
 // Options tunes the engine.
 type Options struct {
-	DataLimit   int64 // bytes given to every PasarGuard user (e.g. 300 GB)
-	ResetAt     int64 // reset PasarGuard usage once it reaches this many bytes
-	Concurrency int   // parallel PasarGuard calls
-	DryRun      bool  // plan only: no API writes, no DB writes
+	DataLimit   int64   // bytes given to every PasarGuard user (e.g. 300 GB)
+	ResetAt     int64   // reset PasarGuard usage once it reaches this many bytes
+	Concurrency int     // parallel PasarGuard calls
+	DryRun      bool    // plan only: no API writes, no DB writes
+	UsageFactor float64 // this panel's usage is multiplied by it before it reaches Rebecca (0 = 1)
 	Logf        func(format string, args ...any)
 	Now         func() time.Time
 }
@@ -344,9 +345,10 @@ func (e *Engine) RunOnce(ctx context.Context) (Stats, error) {
 				st.PanelBaseline = 0
 			}
 			if t.delta > 0 {
-				st.PendingUsage += t.delta
+				charged := scaleUsage(t.delta, e.Opt.UsageFactor)
+				st.PendingUsage += charged
 				stats.UsageUsers++
-				stats.UsageBytes += t.delta
+				stats.UsageBytes += charged
 			}
 		}
 		save = append(save, st)

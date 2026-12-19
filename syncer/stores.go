@@ -329,13 +329,24 @@ WHERE admin_id = ? AND service_id = ?`, adminServices[key], adminServices[key], 
 	return nil
 }
 
-// StateDB keeps the script's bookkeeping in its own MySQL database.
-type StateDB struct{ DB *sql.DB }
+// StateDB keeps the script's bookkeeping in its own MySQL database, one
+// table per PasarGuard panel.
+type StateDB struct {
+	DB    *sql.DB
+	Table string // "" = pgsync_users (the first panel); built by pgsync, never user input
+}
+
+func (s StateDB) table() string {
+	if s.Table == "" {
+		return "pgsync_users"
+	}
+	return s.Table
+}
 
 // Migrate creates the state table if needed.
 func (s StateDB) Migrate(ctx context.Context) error {
 	_, err := s.DB.ExecContext(ctx, `
-CREATE TABLE IF NOT EXISTS pgsync_users (
+CREATE TABLE IF NOT EXISTS `+s.table()+` (
   rebecca_id BIGINT NOT NULL PRIMARY KEY,
   rebecca_username VARCHAR(128) NOT NULL DEFAULT '',
   uuid VARCHAR(36) NOT NULL DEFAULT '',
@@ -352,7 +363,7 @@ CREATE TABLE IF NOT EXISTS pgsync_users (
 // Load reads every state row.
 func (s StateDB) Load(ctx context.Context) (map[int64]State, error) {
 	rows, err := s.DB.QueryContext(ctx, `SELECT rebecca_id, rebecca_username, uuid, panel_id, panel_username,
-       panel_baseline, rebecca_used_after, pending_usage FROM pgsync_users`)
+       panel_baseline, rebecca_used_after, pending_usage FROM `+s.table())
 	if err != nil {
 		return nil, err
 	}
@@ -386,7 +397,7 @@ func (s StateDB) Save(ctx context.Context, states []State) error {
 		}
 		chunk := states[start:end]
 		var b strings.Builder
-		b.WriteString(`INSERT INTO pgsync_users (rebecca_id, rebecca_username, uuid, panel_id, panel_username,
+		b.WriteString(`INSERT INTO ` + s.table() + ` (rebecca_id, rebecca_username, uuid, panel_id, panel_username,
   panel_baseline, rebecca_used_after, pending_usage) VALUES `)
 		args := make([]any, 0, len(chunk)*8)
 		for i, st := range chunk {

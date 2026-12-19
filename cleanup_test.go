@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -68,8 +70,9 @@ func TestCleanupScanThenDelete(t *testing.T) {
 		3: {ID: 3, Username: "extra", Status: "active"},
 	}}
 	m := newMonitor("p")
-	m.engine = &syncer.Engine{Panel: panel, State: cleanState{},
+	engine := &syncer.Engine{Panel: panel, State: cleanState{},
 		Rebecca: cleanRebecca{users: []syncer.RebeccaUser{{ID: 7, Username: "alice", Status: "active"}}}}
+	m.pool = &panelPool{confs: []panelConf{{ID: 1, Factor: 1}}, newEngine: func(context.Context, panelConf) (*syncer.Engine, error) { return engine, nil }}
 	h := m.handler("admin", "secret1")
 	do := func(method, path string, form url.Values) (int, string) {
 		req := httptest.NewRequest(method, path, strings.NewReader(form.Encode()))
@@ -114,5 +117,124 @@ func TestCleanupScanThenDelete(t *testing.T) {
 	}
 	if p := m.cleanup.page(); p.Deleted != 2 || !strings.Contains(p.LastRun, "2 deleted") {
 		t.Fatalf("page %+v", p)
+	}
+}
+
+func TestPanelsSaveLoadAndRunEveryPanel(t *testing.T) {
+	envPath := newTestEnv(t)
+	list := []panelConf{
+		{ID: 1, Name: "main", URL: "https://a.example", User: "u", Pass: "p", Factor: 1},
+		{ID: 3, Name: "two", URL: "https://b.example", User: "u2", Pass: "p2", Factor: 2.5},
+	}
+	if err := savePanels(envPath, list); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := syncer.ReadEnvFile(envPath)
+	got := loadPanels(v)
+	if len(got) != 2 || got[0] != list[0] || got[1] != list[1] || v[keyPanelURL] != "https://a.example" || v["PG_URL"] != "https://a.example" {
+		t.Fatalf("round trip %+v env %v", got, v)
+	}
+	if stateTable(1) != "" || stateTable(3) != "pgsync_users_p3" {
+		t.Fatal("state tables")
+	}
+
+	// Each panel gets its own engine; a failing panel does not stop the other.
+	built := map[int]int{}
+	ran := map[int]bool{}
+	pool := &panelPool{confs: got, newEngine: func(_ context.Context, p panelConf) (*syncer.Engine, error) {
+		built[p.ID]++
+		pan := &cleanPanel{users: map[int64]syncer.PanelUser{}}
+		if p.ID == 3 {
+			ran[3] = true
+			return &syncer.Engine{Panel: failPanel{pan}, State: cleanState{}, Rebecca: cleanRebecca{users: []syncer.RebeccaUser{{ID: 1, Username: "a"}}}}, nil
+		}
+		ran[1] = true
+		return &syncer.Engine{Panel: pan, State: cleanState{}, Rebecca: cleanRebecca{}}, nil
+	}}
+	_, err := pool.runAll(context.Background())
+	if !ran[1] || !ran[3] || err == nil || !strings.Contains(err.Error(), "two:") {
+		t.Fatalf("runAll err=%v ran=%v", err, ran)
+	}
+	pool.runAll(context.Background())
+	if built[1] != 1 || built[3] != 1 {
+		t.Fatalf("engines rebuilt without a change: %v", built)
+	}
+	changed := pool.list()
+	changed[1].Factor = 3
+	pool.set(changed[:2])
+	pool.runAll(context.Background())
+	if built[3] != 2 || built[1] != 1 {
+		t.Fatalf("changed panel not rebuilt: %v", built)
+	}
+	pool.set(changed[:1])
+	if entries, _ := pool.current(context.Background()); len(entries) != 1 || pool.name(3) != "Panel 3" || pool.name(1) != "main" {
+		t.Fatalf("removed panel still running: %d", len(entries))
+	}
+}
+
+// failPanel fails listing users, like an unreachable panel.
+type failPanel struct{ *cleanPanel }
+
+func (failPanel) ListUsers(context.Context) ([]syncer.PanelUser, error) {
+	return nil, errors.New("panel down")
+}
+
+func TestPanelsPageTestsLoginAndSaves(t *testing.T) {
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		if r.URL.Path == "/api/admin/token" && r.PostFormValue("password") == "good" {
+			fmt.Fprint(w, `{"access_token":"t"}`)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"detail":"bad"}`)
+	}))
+	defer fake.Close()
+	envPath := newTestEnv(t)
+	m := newMonitor("p")
+	m.envPath = envPath
+	m.pool = &panelPool{confs: []panelConf{{ID: 1, URL: fake.URL, User: "admin", Pass: "good", Factor: 1}}}
+	h := m.handler("admin", "secret1")
+	post := func(form url.Values) (int, string) {
+		req := httptest.NewRequest("POST", "/panels", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.SetBasicAuth("admin", "secret1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+	keep := url.Values{"url1": {fake.URL}, "user1": {"admin"}, "factor1": {"1"}}
+
+	form := url.Values{"url_new": {fake.URL}, "user_new": {"x"}, "pass_new": {"wrong"}, "factor_new": {"2"}}
+	for k, v := range keep {
+		form[k] = v
+	}
+	if code, body := post(form); code != http.StatusBadRequest || !strings.Contains(body, "login failed") || len(m.pool.list()) != 1 {
+		t.Fatalf("bad login saved: %d %s", code, body)
+	}
+	form.Set("pass_new", "good")
+	if code, body := post(form); code != http.StatusSeeOther {
+		t.Fatalf("save: %d %s", code, body)
+	}
+	list := m.pool.list()
+	if len(list) != 2 || list[1].ID != 2 || list[1].Factor != 2 || list[0].Pass != "good" {
+		t.Fatalf("panels %+v", list)
+	}
+	if v, _ := syncer.ReadEnvFile(envPath); !strings.Contains(v[keyPanels], `"Factor":2`) || v[keyPanelPass] != "good" {
+		t.Fatalf("env %v", v)
+	}
+	remove := url.Values{"url2": {fake.URL}, "user2": {"x"}, "factor2": {"2"}, "remove2": {"1"}}
+	for k, v := range keep {
+		remove[k] = v
+	}
+	if code, _ := post(remove); code != http.StatusSeeOther || len(m.pool.list()) != 1 {
+		t.Fatalf("remove: %d %+v", code, m.pool.list())
+	}
+	req := httptest.NewRequest("GET", "/panels", nil)
+	req.SetBasicAuth("admin", "secret1")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `name="url_new"`) {
+		t.Fatalf("panels page %d", rec.Code)
 	}
 }

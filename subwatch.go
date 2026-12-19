@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,8 +37,16 @@ const (
 	showHosts   = 40 // hosts listed per config in the panel
 )
 
-// subKeys are the settings keys of the subscription slots.
+// subKeys are the settings keys of the subscription slots; subPanelKeys
+// hold the PasarGuard panel each one belongs to.
 var subKeys = [subSlots]string{keySubURL, keySubURL2, keySubURL3, keySubURL4}
+var subPanelKeys = [subSlots]string{"SUB_PANEL_1", "SUB_PANEL_2", "SUB_PANEL_3", "SUB_PANEL_4"}
+
+// Configs are numbered per panel: the subscriptions of one panel share
+// numbers, another panel has its own. cfgKey packs both into one map key.
+const panelKey = 1_000_000
+
+func cfgKey(panel, index int) int { return max(panel, 1)*panelKey + index }
 
 // envMu serialises read-modify-write of the settings file.
 var envMu sync.Mutex
@@ -51,18 +60,22 @@ type hostStat struct {
 
 // configStat is one config position and the hosts it used, most used first.
 type configStat struct {
-	Index int      // 1-based position in the subscriptions
-	Names []string // latest name in each subscription, duplicates dropped
-	Count int
-	Hosts []hostStat // at most showHosts
-	More  int        // further hosts not listed
-	Copy  string     // every host, most used first, comma separated (copy button)
-	Addrs string     // every address (IP), most used first, comma separated
+	Panel     int      // PasarGuard panel id
+	PanelName string   // as shown
+	Index     int      // 1-based position in that panel's subscriptions
+	Names     []string // latest name in each subscription, duplicates dropped
+	Count     int
+	Hosts     []hostStat // at most showHosts
+	More      int        // further hosts not listed
+	Copy      string     // every host, most used first, comma separated (copy button)
+	Addrs     string     // every address (IP), most used first, comma separated
 }
 
 // subSource is one subscription's fetch results within a window.
 type subSource struct {
 	Sub         string // masked address, "" = slot off
+	Panel       int
+	PanelName   string
 	Fetches     int
 	Failed      int
 	MinConfigs  int
@@ -89,25 +102,31 @@ type configAgg struct {
 // subState is the running window, saved across restarts.
 type subState struct {
 	URLs    [subSlots]string
+	Panels  [subSlots]int
 	Cur     subWindowView
-	Configs map[int]*configAgg // 0-based position
+	Configs map[int]*configAgg // cfgKey(panel, 0-based position)
 }
 
 type subWatch struct {
-	mu       sync.Mutex
-	envPath  string
-	histPath string
-	urls     [subSlots]string
-	cur      subWindowView
-	configs  map[int]*configAgg
-	history  []subWindowView // newest last
-	client   *http.Client
-	onClose  func(subWindowView) // called (in its own goroutine) when a full window ends
+	mu        sync.Mutex
+	envPath   string
+	histPath  string
+	urls      [subSlots]string
+	panels    [subSlots]int // panel of each slot
+	cur       subWindowView
+	configs   map[int]*configAgg
+	history   []subWindowView // newest last
+	client    *http.Client
+	onClose   func(subWindowView) // called (in its own goroutine) when a full window ends
+	panelName func(int) string    // display name of a panel id; nil = "Panel N"
 }
 
-func newSubWatch(envPath string, urls [subSlots]string, now time.Time) *subWatch {
+func newSubWatch(envPath string, urls [subSlots]string, panels [subSlots]int, now time.Time) *subWatch {
+	for i := range panels {
+		panels[i] = max(panels[i], 1)
+	}
 	w := &subWatch{envPath: envPath, histPath: filepath.Join(filepath.Dir(envPath), "sub_windows.json"),
-		urls: urls, client: &http.Client{Timeout: 10 * time.Second}}
+		urls: urls, panels: panels, client: &http.Client{Timeout: 10 * time.Second}}
 	if data, err := os.ReadFile(w.histPath); err == nil {
 		_ = json.Unmarshal(data, &w.history)
 	}
@@ -148,6 +167,7 @@ func (w *subWatch) startWindow(now time.Time) {
 	w.cur = subWindowView{Start: now}
 	for i, u := range w.urls {
 		w.cur.Sources[i].Sub = maskSub(u)
+		w.cur.Sources[i].Panel = w.panels[i]
 	}
 	w.configs = map[int]*configAgg{}
 }
@@ -156,8 +176,12 @@ func (w *subWatch) view() subWindowView {
 	v := w.cur
 	v.Configs = make([]configStat, 0, len(w.configs))
 	distinct := map[string]bool{}
-	for index, agg := range w.configs {
-		c := configStat{Index: index + 1}
+	for i := range v.Sources {
+		v.Sources[i].PanelName = w.nameOf(v.Sources[i].Panel)
+	}
+	for key, agg := range w.configs {
+		panel := max(key/panelKey, 1)
+		c := configStat{Panel: panel, PanelName: w.nameOf(panel), Index: key%panelKey + 1}
 		for _, name := range agg.Names {
 			if name != "" && !slices.Contains(c.Names, name) {
 				c.Names = append(c.Names, name)
@@ -186,7 +210,12 @@ func (w *subWatch) view() subWindowView {
 		}
 		v.Configs = append(v.Configs, c)
 	}
-	sort.Slice(v.Configs, func(i, j int) bool { return v.Configs[i].Index < v.Configs[j].Index })
+	sort.Slice(v.Configs, func(i, j int) bool {
+		if v.Configs[i].Panel != v.Configs[j].Panel {
+			return v.Configs[i].Panel < v.Configs[j].Panel
+		}
+		return v.Configs[i].Index < v.Configs[j].Index
+	})
 	v.HostCount = len(distinct)
 	return v
 }
@@ -248,10 +277,11 @@ func (w *subWatch) add(now time.Time, results [subSlots]*fetchResult) {
 		src.LastConfigs = n
 		src.LastErr = ""
 		for index, c := range r.configs {
-			agg := w.configs[index]
+			ck := cfgKey(w.panels[slot], index)
+			agg := w.configs[ck]
 			if agg == nil {
 				agg = &configAgg{Hosts: map[string]*hostStat{}}
-				w.configs[index] = agg
+				w.configs[ck] = agg
 			}
 			agg.Names[slot] = c.Name
 			key := strings.ToLower(c.Host)
@@ -307,15 +337,16 @@ func validSubURL(raw string) error {
 
 // setURLs saves the subscriptions; if any changed, the running window is
 // archived and a new one starts. It reports whether anything changed.
-func (w *subWatch) setURLs(urls [subSlots]string, now time.Time) (bool, error) {
+func (w *subWatch) setURLs(urls [subSlots]string, panels [subSlots]int, now time.Time) (bool, error) {
 	for i := range urls {
 		urls[i] = strings.TrimSpace(urls[i])
+		panels[i] = max(panels[i], 1)
 		if err := validSubURL(urls[i]); err != nil {
 			return false, fmt.Errorf("subscription %d: %w", i+1, err)
 		}
 	}
 	w.mu.Lock()
-	same := urls == w.urls
+	same := urls == w.urls && panels == w.panels
 	w.mu.Unlock()
 	if same {
 		return false, nil
@@ -323,6 +354,7 @@ func (w *subWatch) setURLs(urls [subSlots]string, now time.Time) (bool, error) {
 	set := map[string]string{}
 	for i, key := range subKeys {
 		set[key] = urls[i]
+		set[subPanelKeys[i]] = strconv.Itoa(panels[i])
 	}
 	if err := updateEnv(w.envPath, set); err != nil {
 		return false, err
@@ -330,13 +362,21 @@ func (w *subWatch) setURLs(urls [subSlots]string, now time.Time) (bool, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.closeWindow(now)
-	w.urls = urls
+	w.urls, w.panels = urls, panels
 	w.startWindow(now)
 	return true, nil
 }
 
+func (w *subWatch) nameOf(panel int) string {
+	if w.panelName != nil {
+		return w.panelName(panel)
+	}
+	return fmt.Sprintf("Panel %d", panel)
+}
+
 type subSnapshot struct {
 	URLs    [subSlots]string
+	Panels  [subSlots]int
 	On      bool
 	Cur     subWindowView
 	EndsIn  string
@@ -347,7 +387,7 @@ type subSnapshot struct {
 func (w *subWatch) snapshot(now time.Time) subSnapshot {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	s := subSnapshot{URLs: w.urls, Cur: w.view(),
+	s := subSnapshot{URLs: w.urls, Panels: w.panels, Cur: w.view(),
 		EndsIn: (subWindow - now.Sub(w.cur.Start)).Round(time.Second).String()}
 	for _, u := range w.urls {
 		s.On = s.On || u != ""
@@ -367,7 +407,7 @@ func (w *subWatch) snapshot(now time.Time) subSnapshot {
 func (w *subWatch) stateJSON() (json.RawMessage, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return json.Marshal(subState{URLs: w.urls, Cur: w.cur, Configs: w.configs})
+	return json.Marshal(subState{URLs: w.urls, Panels: w.panels, Cur: w.cur, Configs: w.configs})
 }
 
 func (w *subWatch) restore(st subState, now time.Time) {
@@ -376,12 +416,22 @@ func (w *subWatch) restore(st subState, now time.Time) {
 	if st.Configs == nil || st.Cur.Start.IsZero() {
 		return
 	}
-	urls := w.urls
-	w.urls, w.cur, w.configs = st.URLs, st.Cur, st.Configs
+	for i := range st.Panels {
+		st.Panels[i] = max(st.Panels[i], 1) // saved before panels existed
+	}
+	configs := make(map[int]*configAgg, len(st.Configs))
+	for key, agg := range st.Configs {
+		if key < panelKey {
+			key = cfgKey(1, key)
+		}
+		configs[key] = agg
+	}
+	urls, panels := w.urls, w.panels
+	w.urls, w.panels, w.cur, w.configs = st.URLs, st.Panels, st.Cur, configs
 	w.cur.Configs = nil
-	if urls != st.URLs || now.Sub(w.cur.Start) >= subWindow {
+	if urls != st.URLs || panels != st.Panels || now.Sub(w.cur.Start) >= subWindow {
 		w.closeWindow(now)
-		w.urls = urls
+		w.urls, w.panels = urls, panels
 		w.startWindow(now)
 	}
 }

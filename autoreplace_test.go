@@ -42,7 +42,7 @@ func (f *fakeHosts) SetValues(_ context.Context, id int64, field string, values 
 
 func TestAutoMapRoundTrip(t *testing.T) {
 	m := parseAutoMap(" 12:2, 3:9:ip ,bad, 4:0, x:1, 7:1:both, 8:1:nope")
-	if formatAutoMap(m) != "3:9:ip:,7:1:both:,12:2:host:" {
+	if formatAutoMap(m) != "3:9:ip::1,7:1:both::1,12:2:host::1" {
 		t.Fatalf("map %v -> %q", m, formatAutoMap(m))
 	}
 }
@@ -123,7 +123,7 @@ func TestAutoPageSavesSettings(t *testing.T) {
 	if code := post(url.Values{"enabled": {"1"}, "map5": {"3"}, "mode5": {"ip"}, "map6": {""}}); code != http.StatusSeeOther {
 		t.Fatalf("save: %d", code)
 	}
-	if v, _ := syncer.ReadEnvFile(envPath); v[keyAutoReplace] != "1" || v[keyAutoMap] != "5:3:ip:" || v["PG_URL"] != "x" {
+	if v, _ := syncer.ReadEnvFile(envPath); v[keyAutoReplace] != "1" || v[keyAutoMap] != "5:3:ip::1" || v["PG_URL"] != "x" {
 		t.Fatalf("env %v", v)
 	}
 	if s := m.snapshot(); s.Auto == nil || !s.Auto.Enabled || s.Auto.Mapped != 1 {
@@ -134,11 +134,11 @@ func TestAutoPageSavesSettings(t *testing.T) {
 func TestOnlyFullWindowsReachOnClose(t *testing.T) {
 	envPath := newTestEnv(t)
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	w := newSubWatch(envPath, [subSlots]string{"https://p.example/sub/a"}, t0)
+	w := newSubWatch(envPath, [subSlots]string{"https://p.example/sub/a"}, [subSlots]int{}, t0)
 	closed := make(chan subWindowView, 2)
 	w.onClose = func(v subWindowView) { closed <- v }
 	w.add(t0.Add(time.Minute), [subSlots]*fetchResult{res(subConfig{Host: "h1", Name: "A"})})
-	if _, err := w.setURLs([subSlots]string{"https://q.example/sub/b"}, t0.Add(2*time.Minute)); err != nil {
+	if _, err := w.setURLs([subSlots]string{"https://q.example/sub/b"}, [subSlots]int{}, t0.Add(2*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	w.add(t0.Add(3*time.Minute), [subSlots]*fetchResult{res(subConfig{Host: "h2", Name: "A"})})
@@ -213,7 +213,7 @@ func TestAutoReplaceFollowsNames(t *testing.T) {
 	if a.mapping[1].Config != 4 || a.mapping[2].Config != 3 {
 		t.Fatalf("mapping %+v", a.mapping)
 	}
-	if v, _ := syncer.ReadEnvFile(envPath); !strings.Contains(v[keyAutoMap], "1:4:host:DE+sr33") {
+	if v, _ := syncer.ReadEnvFile(envPath); !strings.Contains(v[keyAutoMap], "1:4:host:DE+sr33:1") {
 		t.Fatalf("followed number not saved: %q", v[keyAutoMap])
 	}
 	got := map[int64]string{}
@@ -222,5 +222,23 @@ func TestAutoReplaceFollowsNames(t *testing.T) {
 	}
 	if !strings.Contains(got[1], "from #2 to #4") || !strings.Contains(got[2], "not found") || got[3] != "host: ok" {
 		t.Fatalf("results %v", got)
+	}
+}
+
+func TestAutoReplaceFollowsOnlyItsPanel(t *testing.T) {
+	store := &fakeHosts{hosts: map[int64]*rebHost{1: {ID: 1, Hosts: []string{"old"}}}}
+	a := &autoReplace{envPath: newTestEnv(t), store: store, enabled: true, logf: func(string, ...any) {},
+		mapping: map[int64]autoTarget{1: {Panel: 2, Config: 1, Mode: modeHost, Names: []string{"DE"}}}}
+	w := subWindowView{Configs: []configStat{
+		{Panel: 1, Index: 1, Names: []string{"DE"}, Copy: "panel1.example"},
+		{Panel: 2, Index: 1, Names: []string{"FI"}, Copy: "wrong.example"},
+		{Panel: 2, Index: 3, Names: []string{"DE"}, Copy: "panel2.example"},
+	}}
+	a.apply(context.Background(), w)
+	if store.hosts[1].Hosts[0] != "panel2.example" || a.mapping[1].Config != 3 || a.mapping[1].Panel != 2 {
+		t.Fatalf("hosts %v mapping %+v", store.hosts[1].Hosts, a.mapping[1])
+	}
+	if m := parseAutoMap(formatAutoMap(a.mapping)); m[1].Panel != 2 || m[1].Config != 3 {
+		t.Fatalf("panel not kept in settings: %+v", m[1])
 	}
 }

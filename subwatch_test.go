@@ -59,7 +59,7 @@ func names(cs []configStat) string {
 func TestSubWindowMergesByPositionRollsOverAndSwitches(t *testing.T) {
 	envPath := newTestEnv(t)
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	w := newSubWatch(envPath, [subSlots]string{"https://p.example/sub/aaaaaaaaaa", "", "https://r.example/sub/cccccccccc"}, t0)
+	w := newSubWatch(envPath, [subSlots]string{"https://p.example/sub/aaaaaaaaaa", "", "https://r.example/sub/cccccccccc"}, [subSlots]int{}, t0)
 
 	// Config 2 is named per user in each subscription; it is still one row.
 	w.add(t0.Add(15*time.Second), [subSlots]*fetchResult{
@@ -97,14 +97,14 @@ func TestSubWindowMergesByPositionRollsOverAndSwitches(t *testing.T) {
 		t.Fatalf("rollover: prev=%+v history=%d cur=%+v", s.Prev, len(s.History), s.Cur)
 	}
 
-	if _, err := w.setURLs([subSlots]string{"ftp://bad"}, t0); err == nil {
+	if _, err := w.setURLs([subSlots]string{"ftp://bad"}, [subSlots]int{}, t0); err == nil {
 		t.Fatal("bad address accepted")
 	}
 	same := s.URLs
-	if changed, err := w.setURLs(same, t0.Add(subWindow+3*time.Second)); err != nil || changed {
+	if changed, err := w.setURLs(same, s.Panels, t0.Add(subWindow+3*time.Second)); err != nil || changed {
 		t.Fatalf("unchanged save: changed=%v err=%v", changed, err)
 	}
-	if changed, err := w.setURLs([subSlots]string{"https://q.example/sub/bbbbbbbbbb"}, t0.Add(subWindow+4*time.Second)); err != nil || !changed {
+	if changed, err := w.setURLs([subSlots]string{"https://q.example/sub/bbbbbbbbbb"}, [subSlots]int{}, t0.Add(subWindow+4*time.Second)); err != nil || !changed {
 		t.Fatalf("switch: changed=%v err=%v", changed, err)
 	}
 	s = w.snapshot(t0.Add(subWindow + 5*time.Second))
@@ -114,7 +114,7 @@ func TestSubWindowMergesByPositionRollsOverAndSwitches(t *testing.T) {
 	if v, _ := syncer.ReadEnvFile(envPath); v[keySubURL] != "https://q.example/sub/bbbbbbbbbb" || v[keySubURL3] != "" || v["PG_URL"] != "x" {
 		t.Fatalf("env not saved: %v", v)
 	}
-	if again := newSubWatch(envPath, [subSlots]string{}, t0); len(again.history) != 2 {
+	if again := newSubWatch(envPath, [subSlots]string{}, [subSlots]int{}, t0); len(again.history) != 2 {
 		t.Fatalf("history not persisted: %d", len(again.history))
 	}
 }
@@ -126,7 +126,7 @@ func TestPanelStateSurvivesRestart(t *testing.T) {
 	now := time.Now()
 
 	m := newMonitor("p")
-	m.sub = newSubWatch(envPath, urls, now)
+	m.sub = newSubWatch(envPath, urls, [subSlots]int{}, now)
 	m.record(syncer.Stats{RebeccaUsers: 18109, Created: 2}, nil)
 	m.logf("update %q failed: %v", "ali", "timeout")
 	m.sub.add(now, [subSlots]*fetchResult{res(subConfig{Host: "h1", Name: "A"})})
@@ -136,7 +136,7 @@ func TestPanelStateSurvivesRestart(t *testing.T) {
 
 	// Same subscriptions, restarted within the window: everything continues.
 	m2 := newMonitor("p")
-	m2.sub = newSubWatch(envPath, urls, now.Add(time.Minute))
+	m2.sub = newSubWatch(envPath, urls, [subSlots]int{}, now.Add(time.Minute))
 	m2.load(statePath, now.Add(time.Minute))
 	s := m2.snapshot()
 	if s.Last == nil || s.Last.Stats.RebeccaUsers != 18109 || s.Total.Created != 2 || len(s.Logs) != 1 || !s.Started.Equal(m.since) {
@@ -149,7 +149,7 @@ func TestPanelStateSurvivesRestart(t *testing.T) {
 
 	// Restarted after the window ended: the saved window becomes the previous one.
 	m3 := newMonitor("p")
-	m3.sub = newSubWatch(envPath, urls, now.Add(time.Hour))
+	m3.sub = newSubWatch(envPath, urls, [subSlots]int{}, now.Add(time.Hour))
 	m3.load(statePath, now.Add(time.Hour))
 	if sub := m3.snapshot().Sub; sub.Prev == nil || sub.Prev.Configs[0].Count != 1 || len(sub.Cur.Configs) != 0 {
 		t.Fatalf("expired window not archived: %+v", sub)
@@ -167,7 +167,7 @@ func TestPanelStateSurvivesRestart(t *testing.T) {
 func TestSubFormRefusesCrossSitePost(t *testing.T) {
 	envPath := newTestEnv(t)
 	m := newMonitor("p")
-	m.sub = newSubWatch(envPath, [subSlots]string{}, time.Now())
+	m.sub = newSubWatch(envPath, [subSlots]string{}, [subSlots]int{}, time.Now())
 	h := m.handler("admin", "secret1")
 	post := func(origin string, form url.Values) int {
 		req := httptest.NewRequest("POST", "https://panel.example:2083/sub", strings.NewReader(form.Encode()))
@@ -208,7 +208,7 @@ func TestOldFormatHistoryIsDropped(t *testing.T) {
 	envPath := newTestEnv(t)
 	old := `[{"Start":"2026-01-01T00:00:00Z","Configs":[{"Name":"x","Count":3}]},{"Start":"2026-01-01T00:15:00Z","Configs":[{"Index":1,"Count":2,"Hosts":[{"Host":"a","Count":1},{"Host":"b","Count":1}]}]}]`
 	_ = os.WriteFile(filepath.Join(filepath.Dir(envPath), "sub_windows.json"), []byte(old), 0o600)
-	if w := newSubWatch(envPath, [subSlots]string{}, time.Now()); len(w.history) != 1 || w.history[0].Configs[0].Index != 1 || w.history[0].Configs[0].Copy != "a,b" {
+	if w := newSubWatch(envPath, [subSlots]string{}, [subSlots]int{}, time.Now()); len(w.history) != 1 || w.history[0].Configs[0].Index != 1 || w.history[0].Configs[0].Copy != "a,b" {
 		t.Fatalf("history = %+v", w.history)
 	}
 }
@@ -216,5 +216,33 @@ func TestOldFormatHistoryIsDropped(t *testing.T) {
 func TestSubIntervals(t *testing.T) {
 	if subInterval(0) != 20*time.Second || subInterval(1) != 30*time.Second || subInterval(2) != 40*time.Second || subInterval(3) != 50*time.Second {
 		t.Fatalf("intervals %v %v %v", subInterval(0), subInterval(1), subInterval(2))
+	}
+}
+
+func TestSubConfigsNumberedPerPanel(t *testing.T) {
+	envPath := newTestEnv(t)
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	w := newSubWatch(envPath, [subSlots]string{"https://a.example/s/1", "https://a.example/s/2", "https://b.example/s/3"}, [subSlots]int{1, 1, 2}, t0)
+	w.panelName = func(id int) string { return fmt.Sprintf("P%d", id) }
+	w.add(t0.Add(time.Second), [subSlots]*fetchResult{
+		res(subConfig{Host: "a1", Name: "x"}, subConfig{Host: "a2", Name: "y"}),
+		res(subConfig{Host: "a1b", Name: "x2"}),
+		res(subConfig{Host: "b1", Name: "z"}),
+	})
+	got := []string{}
+	for _, c := range w.snapshot(t0.Add(2 * time.Second)).Cur.Configs {
+		got = append(got, fmt.Sprintf("%s#%d:%s", c.PanelName, c.Index, c.Copy))
+	}
+	if strings.Join(got, " ") != "P1#1:a1,a1b P1#2:a2 P2#1:b1" {
+		t.Fatalf("configs %v", got)
+	}
+	if s := w.snapshot(t0); s.Cur.Sources[2].PanelName != "P2" || s.Panels != [subSlots]int{1, 1, 2, 1} {
+		t.Fatalf("sources %+v panels %v", s.Cur.Sources, s.Panels)
+	}
+	if changed, err := w.setURLs(w.urls, [subSlots]int{1, 2, 2, 1}, t0.Add(3*time.Second)); err != nil || !changed {
+		t.Fatalf("panel change not saved: %v %v", changed, err)
+	}
+	if v, _ := syncer.ReadEnvFile(envPath); v["SUB_PANEL_2"] != "2" {
+		t.Fatalf("env %v", v)
 	}
 }

@@ -41,6 +41,9 @@ const (
 	keyPanelURL    = "PG_URL"
 	keyPanelUser   = "PG_USER"
 	keyPanelPass   = "PG_PASS"
+	keyPanelName   = "PG_NAME"
+	keyPanelFactor = "PG_FACTOR" // usage multiplier of panel 1
+	keyPanels      = "PANELS"    // the other PasarGuard panels, JSON
 	keyRebHost     = "REBECCA_DB_HOST"
 	keyRebPort     = "REBECCA_DB_PORT"
 	keyRebName     = "REBECCA_DB_NAME"
@@ -72,7 +75,7 @@ const (
 
 var envOrder = []string{
 	keyStateHost, keyStatePort, keyStateName, keyStateUser, keyStatePass,
-	keyPanelURL, keyPanelUser, keyPanelPass,
+	keyPanelURL, keyPanelUser, keyPanelPass, keyPanelName, keyPanelFactor, keyPanels,
 	keyRebHost, keyRebPort, keyRebName, keyRebUser, keyRebPass,
 	keyInterval, keyLimitGB, keyResetGB, keyConcurrency,
 	keyWebPort, keyWebCert, keyWebKey, keyWebUser, keyWebPass,
@@ -435,12 +438,38 @@ func run(ctx context.Context, envPath string, mode string) error {
 	defer rebeccaDB.Close()
 
 	mon := newMonitor(v[keyPanelURL])
+	const gb = int64(1 << 30)
+	mon.envPath = envPath
+	mon.pool = &panelPool{confs: loadPanels(v), newEngine: func(ctx context.Context, p panelConf) (*syncer.Engine, error) {
+		state := syncer.StateDB{DB: stateDB, Table: stateTable(p.ID)}
+		if err := state.Migrate(ctx); err != nil {
+			return nil, fmt.Errorf("create state table: %w", err)
+		}
+		return &syncer.Engine{
+			Panel:   syncer.NewPanelClient(p.URL, p.User, p.Pass),
+			Rebecca: syncer.RebeccaDB{DB: rebeccaDB},
+			State:   state,
+			Opt: syncer.Options{
+				DataLimit:   intSetting(v, keyLimitGB, 300) * gb,
+				ResetAt:     intSetting(v, keyResetGB, 250) * gb,
+				Concurrency: int(intSetting(v, keyConcurrency, 8)),
+				DryRun:      mode == "dry-run",
+				UsageFactor: p.Factor,
+				Logf: func(format string, args ...any) {
+					mon.logf(p.label()+": "+format, args...)
+				},
+			},
+		}, nil
+	}}
 	if mode == "run" {
 		var urls [subSlots]string
+		var panels [subSlots]int
 		for i, key := range subKeys {
 			urls[i] = v[key]
+			panels[i], _ = strconv.Atoi(v[subPanelKeys[i]])
 		}
-		mon.sub = newSubWatch(envPath, urls, time.Now())
+		mon.sub = newSubWatch(envPath, urls, panels, time.Now())
+		mon.sub.panelName = mon.pool.name
 		statePath := filepath.Join(filepath.Dir(envPath), "panel_state.json")
 		mon.load(statePath, time.Now())
 		defer func() {
@@ -450,6 +479,7 @@ func run(ctx context.Context, envPath string, mode string) error {
 		}()
 		go mon.keepSaved(ctx, statePath)
 		mon.auto = newAutoReplace(envPath, v, &rebeccaHosts{db: rebeccaDB}, mon.logf)
+		mon.auto.panelName = mon.pool.name
 		mon.sub.onClose = func(w subWindowView) {
 			applyCtx, cancel := context.WithTimeout(ctx, time.Minute)
 			defer cancel()
@@ -458,31 +488,17 @@ func run(ctx context.Context, envPath string, mode string) error {
 		go mon.sub.loop(ctx, mon.logf)
 	}
 
-	const gb = int64(1 << 30)
-	engine := &syncer.Engine{
-		Panel:   syncer.NewPanelClient(v[keyPanelURL], v[keyPanelUser], v[keyPanelPass]),
-		Rebecca: syncer.RebeccaDB{DB: rebeccaDB},
-		State:   syncer.StateDB{DB: stateDB},
-		Opt: syncer.Options{
-			DataLimit:   intSetting(v, keyLimitGB, 300) * gb,
-			ResetAt:     intSetting(v, keyResetGB, 250) * gb,
-			Concurrency: int(intSetting(v, keyConcurrency, 8)),
-			DryRun:      mode == "dry-run",
-			Logf:        mon.logf,
-		},
-	}
-	mon.engine = engine
 	if mode == "run" && v[keyWebPort] != "" {
 		go mon.serveWeb(ctx, v)
 	}
 	interval := time.Duration(intSetting(v, keyInterval, 60)) * time.Second
-	log.Printf("pgsync started: %d Rebecca users, panel %s, every %s", users, v[keyPanelURL], interval)
+	log.Printf("pgsync started: %d Rebecca users, %d panels, every %s", users, len(mon.pool.list()), interval)
 
 	cycle := func() {
 		cycleCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 		defer cancel()
 		mon.syncMu.Lock() // a cleanup delete runs alone
-		stats, err := engine.RunOnce(cycleCtx)
+		stats, err := mon.pool.runAll(cycleCtx)
 		mon.syncMu.Unlock()
 		mon.record(stats, err)
 		prefix := ""

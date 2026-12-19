@@ -6,6 +6,7 @@ import (
 	"html/template"
 	"net/http"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -25,6 +26,7 @@ const (
 
 type cleanupState struct {
 	mu        sync.Mutex
+	panelID   int // the panel scanned
 	scanning  bool
 	deleting  bool
 	scannedAt time.Time
@@ -38,6 +40,9 @@ type cleanupState struct {
 }
 
 type cleanupPage struct {
+	Panels             []panelConf
+	PanelID            int
+	PanelName          string
 	Scanning, Deleting bool
 	ScannedAt          time.Time
 	Fresh              bool
@@ -59,7 +64,7 @@ type statusCount struct {
 func (c *cleanupState) page() cleanupPage {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	p := cleanupPage{Scanning: c.scanning, Deleting: c.deleting, ScannedAt: c.scannedAt, ScanErr: c.scanErr,
+	p := cleanupPage{PanelID: c.panelID, Scanning: c.scanning, Deleting: c.deleting, ScannedAt: c.scannedAt, ScanErr: c.scanErr,
 		Rebecca: c.rebecca, Panel: c.panel, Total: len(c.orphans), Deleted: c.deleted, Failed: c.failed, LastRun: c.lastRun,
 		Fresh: !c.scannedAt.IsZero() && time.Since(c.scannedAt) < cleanupScanValid}
 	counts := map[string]int{}
@@ -78,19 +83,26 @@ func (c *cleanupState) page() cleanupPage {
 	return p
 }
 
-func (m *monitor) cleanupScan() {
+func (m *monitor) cleanupScan(panelID int) {
 	c := &m.cleanup
 	c.mu.Lock()
 	if c.scanning || c.deleting {
 		c.mu.Unlock()
 		return
 	}
-	c.scanning, c.scanErr = true, ""
+	c.scanning, c.scanErr, c.panelID, c.orphans, c.scannedAt = true, "", panelID, nil, time.Time{}
 	c.mu.Unlock()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		orphans, rb, panel, err := m.engine.PanelOrphans(ctx)
+		engine := m.pool.engine(ctx, panelID)
+		if engine == nil {
+			c.mu.Lock()
+			c.scanning, c.scanErr = false, "unknown panel"
+			c.mu.Unlock()
+			return
+		}
+		orphans, rb, panel, err := engine.PanelOrphans(ctx)
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.scanning = false
@@ -114,6 +126,7 @@ func (m *monitor) cleanupDelete() {
 	for _, u := range c.orphans {
 		scanned[u.ID] = true
 	}
+	panelID := c.panelID
 	c.deleting, c.deleted, c.failed = true, 0, 0
 	c.mu.Unlock()
 	go func() {
@@ -127,7 +140,12 @@ func (m *monitor) cleanupDelete() {
 			c.orphans, c.scannedAt = nil, time.Time{}
 			c.mu.Unlock()
 		}
-		now, _, _, err := m.engine.PanelOrphans(ctx)
+		engine := m.pool.engine(ctx, panelID)
+		if engine == nil {
+			finish("panel no longer configured, nothing deleted")
+			return
+		}
+		now, _, _, err := engine.PanelOrphans(ctx)
 		if err != nil {
 			m.logf("cleanup: re-check failed, nothing deleted: %v", err)
 			finish("re-check failed, nothing deleted: " + err.Error())
@@ -141,7 +159,7 @@ func (m *monitor) cleanupDelete() {
 		}
 		for start := 0; start < len(targets); start += cleanupBatch {
 			batch := targets[start:min(start+cleanupBatch, len(targets))]
-			err := m.engine.Panel.DeleteUsers(ctx, batch)
+			err := engine.Panel.DeleteUsers(ctx, batch)
 			c.mu.Lock()
 			if err != nil {
 				c.failed += len(batch)
@@ -156,29 +174,39 @@ func (m *monitor) cleanupDelete() {
 		c.mu.Lock()
 		deleted, failed := c.deleted, c.failed
 		c.mu.Unlock()
-		m.logf("cleanup: deleted %d PasarGuard users not in Rebecca (%d failed)", deleted, failed)
+		m.logf("cleanup: deleted %d users not in Rebecca from %s (%d failed)", deleted, m.pool.name(panelID), failed)
 		finish(fmt.Sprintf("%d deleted, %d failed", deleted, failed))
 	}()
 }
 
 func (m *monitor) cleanupHandlers(mux *http.ServeMux) {
 	mux.HandleFunc("GET /cleanup", func(w http.ResponseWriter, r *http.Request) {
-		if m.engine == nil {
+		if m.pool == nil {
 			http.Error(w, "cleanup is not available", http.StatusServiceUnavailable)
 			return
 		}
+		p := m.cleanup.page()
+		p.Panels = m.pool.list()
+		if p.PanelID == 0 {
+			p.PanelID = 1
+		}
+		p.PanelName = m.pool.name(p.PanelID)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_ = cleanupTemplate.Execute(w, m.cleanup.page())
+		_ = cleanupTemplate.Execute(w, p)
 	})
 	mux.HandleFunc("POST /cleanup/scan", func(w http.ResponseWriter, r *http.Request) {
-		if !sameOrigin(w, r) || m.engine == nil {
+		if !sameOrigin(w, r) || m.pool == nil {
 			return
 		}
-		m.cleanupScan()
+		id, err := strconv.Atoi(r.PostFormValue("panel"))
+		if err != nil || id < 1 {
+			id = 1
+		}
+		m.cleanupScan(id)
 		http.Redirect(w, r, "/cleanup", http.StatusSeeOther)
 	})
 	mux.HandleFunc("POST /cleanup/delete", func(w http.ResponseWriter, r *http.Request) {
-		if !sameOrigin(w, r) || m.engine == nil {
+		if !sameOrigin(w, r) || m.pool == nil {
 			return
 		}
 		if r.PostFormValue("confirm") != "yes" {
@@ -212,17 +240,18 @@ A user is kept if pgsync's saved state ties it to a Rebecca user, if its name is
 {{if .Deleting}}<p><b>Deleting…</b> {{.Deleted}} deleted, <span class="bad">{{.Failed}} failed</span> so far. Sync cycles wait until this finishes.</p>
 {{else if .Scanning}}<p><b>Scanning…</b> reading every Rebecca and PasarGuard user (can take a minute).</p>
 {{else}}
-<form method="post" action="/cleanup/scan"><button type="submit">Scan (nothing is deleted)</button></form>
+<form method="post" action="/cleanup/scan">Panel: <select name="panel">{{range .Panels}}<option value="{{.ID}}"{{if eq .ID $.PanelID}} selected{{end}}>{{.ID}} · {{if .Name}}{{.Name}}{{else}}{{.URL}}{{end}}</option>{{end}}</select>
+<button type="submit">Scan (nothing is deleted)</button></form>
 {{if .ScanErr}}<p class="bad"><b>Scan failed:</b> {{.ScanErr}}</p>{{end}}
 {{if .Fresh}}
-<h3>Scan of {{clock .ScannedAt}}</h3>
+<h3>Scan of {{.PanelName}} · {{clock .ScannedAt}}</h3>
 <p>Rebecca users (not deleted): <b>{{.Rebecca}}</b> · PasarGuard users: <b>{{.Panel}}</b> · <b class="bad">not in Rebecca: {{.Total}}</b></p>
 {{if .ByStatus}}<table><tr><th>PasarGuard status</th><th>Users to delete</th></tr>
 {{range .ByStatus}}<tr><td>{{if .Status}}{{.Status}}{{else}}(none){{end}}</td><td>{{.Count}}</td></tr>{{end}}</table>{{end}}
 {{if .Total}}
 <form method="post" action="/cleanup/delete" style="margin:16px 0">
 <label><input type="checkbox" name="confirm" value="yes" required> I checked the list; delete these {{.Total}} users from PasarGuard</label><br><br>
-<button type="submit" class="danger">Delete {{.Total}} users from PasarGuard</button>
+<button type="submit" class="danger">Delete {{.Total}} users from {{.PanelName}}</button>
 </form>
 <p><small>At delete time the list is checked again; a user that got a Rebecca owner since the scan is kept. The scan is valid for 15 minutes.</small></p>
 <h3>Users that would be deleted</h3>

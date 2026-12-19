@@ -32,7 +32,8 @@ func validMode(m string) bool { return m == modeHost || m == modeIP || m == mode
 
 // autoTarget is the config a Rebecca host follows and what it takes from it.
 type autoTarget struct {
-	Config int // 1-based
+	Panel  int // PasarGuard panel whose configs it follows (0 = 1)
+	Config int // 1-based, within that panel
 	Mode   string
 	Names  []string // the config's names when it was saved; empty = follow the number only
 }
@@ -53,25 +54,27 @@ type hostStore interface {
 }
 
 type autoResult struct {
-	HostID int64
-	Remark string
-	Config int
-	Mode   string
-	Status string // ok | replaced | a problem (one part per field)
-	Hosts  string // the Host values Rebecca has after the check
-	Addrs  string // the addresses Rebecca has after the check
+	HostID    int64
+	Remark    string
+	PanelName string
+	Config    int
+	Mode      string
+	Status    string // ok | replaced | a problem (one part per field)
+	Hosts     string // the Host values Rebecca has after the check
+	Addrs     string // the addresses Rebecca has after the check
 }
 
 type autoReplace struct {
-	mu      sync.Mutex
-	envPath string
-	store   hostStore
-	logf    func(string, ...any)
-	enabled bool
-	mapping map[int64]autoTarget // Rebecca host id -> target
-	last    time.Time
-	window  string // the window the last check used
-	results []autoResult
+	mu        sync.Mutex
+	envPath   string
+	store     hostStore
+	logf      func(string, ...any)
+	panelName func(int) string // nil = "Panel N"
+	enabled   bool
+	mapping   map[int64]autoTarget // Rebecca host id -> target
+	last      time.Time
+	window    string // the window the last check used
+	results   []autoResult
 }
 
 func newAutoReplace(envPath string, v map[string]string, store hostStore, logf func(string, ...any)) *autoReplace {
@@ -79,13 +82,14 @@ func newAutoReplace(envPath string, v map[string]string, store hostStore, logf f
 		enabled: v[keyAutoReplace] == "1", mapping: parseAutoMap(v[keyAutoMap])}
 }
 
-// parseAutoMap reads "hostID:config[:mode[:names]],..." (names: URL-escaped,
-// "|" separated); mode defaults to host and bad pairs are skipped.
+// parseAutoMap reads "hostID:config[:mode[:names[:panel]]],..." (names:
+// URL-escaped, "|" separated); mode defaults to host, panel to 1, and bad
+// pairs are skipped.
 func parseAutoMap(s string) map[int64]autoTarget {
 	out := map[int64]autoTarget{}
 	for _, pair := range strings.Split(s, ",") {
 		parts := strings.Split(strings.TrimSpace(pair), ":")
-		if len(parts) < 2 || len(parts) > 4 {
+		if len(parts) < 2 || len(parts) > 5 {
 			continue
 		}
 		hostID, err1 := strconv.ParseInt(parts[0], 10, 64)
@@ -95,15 +99,21 @@ func parseAutoMap(s string) map[int64]autoTarget {
 			mode = parts[2]
 		}
 		var names []string
-		if len(parts) == 4 && parts[3] != "" {
+		if len(parts) >= 4 && parts[3] != "" {
 			for _, n := range strings.Split(parts[3], "|") {
 				if name, err := url.QueryUnescape(n); err == nil && name != "" {
 					names = append(names, name)
 				}
 			}
 		}
+		panel := 1
+		if len(parts) == 5 {
+			if p, err := strconv.Atoi(parts[4]); err == nil && p > 0 {
+				panel = p
+			}
+		}
 		if err1 == nil && err2 == nil && hostID > 0 && config > 0 && validMode(mode) {
-			out[hostID] = autoTarget{Config: config, Mode: mode, Names: names}
+			out[hostID] = autoTarget{Panel: panel, Config: config, Mode: mode, Names: names}
 		}
 	}
 	return out
@@ -122,7 +132,7 @@ func formatAutoMap(m map[int64]autoTarget) string {
 		for j, n := range t.Names {
 			escaped[j] = url.QueryEscape(n)
 		}
-		pairs[i] = fmt.Sprintf("%d:%d:%s:%s", id, t.Config, t.Mode, strings.Join(escaped, "|"))
+		pairs[i] = fmt.Sprintf("%d:%d:%s:%s:%d", id, t.Config, t.Mode, strings.Join(escaped, "|"), max(t.Panel, 1))
 	}
 	return strings.Join(pairs, ",")
 }
@@ -172,13 +182,14 @@ func followNames(t autoTarget, configs []configStat) (index int, ok bool) {
 		}
 		return false
 	}
+	panel := max(t.Panel, 1)
 	for _, c := range configs {
-		if c.Index == t.Config && has(c) {
+		if max(c.Panel, 1) == panel && c.Index == t.Config && has(c) {
 			return t.Config, true
 		}
 	}
 	for _, c := range configs {
-		if has(c) {
+		if max(c.Panel, 1) == panel && has(c) {
 			return c.Index, true
 		}
 	}
@@ -202,7 +213,7 @@ func (a *autoReplace) apply(ctx context.Context, w subWindowView) {
 	}
 	configs := map[int]configStat{}
 	for _, c := range w.Configs {
-		configs[c.Index] = c
+		configs[cfgKey(c.Panel, c.Index)] = c
 	}
 	moved := map[int64]int{} // host id -> new config number
 	var results []autoResult
@@ -226,7 +237,7 @@ func (a *autoReplace) apply(ctx context.Context, w subWindowView) {
 		}
 		target := mapping[id]
 		h, found := byID[id]
-		r := autoResult{HostID: id, Remark: h.Remark, Config: target.Config, Mode: target.Mode,
+		r := autoResult{HostID: id, Remark: h.Remark, PanelName: a.nameOf(target.Panel), Config: target.Config, Mode: target.Mode,
 			Hosts: strings.Join(h.Hosts, ","), Addrs: strings.Join(h.Addrs, ",")}
 		if !found {
 			r.Status = "host not found or disabled in Rebecca"
@@ -264,7 +275,7 @@ func (a *autoReplace) apply(ctx context.Context, w subWindowView) {
 				*after = strings.Join(want, ",")
 			}
 		}
-		c := configs[target.Config]
+		c := configs[cfgKey(target.Panel, target.Config)]
 		if target.Mode == modeHost || target.Mode == modeBoth {
 			check("host", "host", h.Hosts, splitList(c.Copy), &r.Hosts)
 		}
@@ -295,6 +306,13 @@ func (a *autoReplace) apply(ctx context.Context, w subWindowView) {
 			a.logf("automatic replacement: save followed config numbers failed: %v", err)
 		}
 	}
+}
+
+func (a *autoReplace) nameOf(panel int) string {
+	if a.panelName != nil {
+		return a.panelName(max(panel, 1))
+	}
+	return fmt.Sprintf("Panel %d", max(panel, 1))
 }
 
 type autoView struct {

@@ -670,3 +670,23 @@ func TestPanelOrphansRecreatedUser(t *testing.T) {
 		t.Fatalf("untied: err=%v orphans=%+v", err, orphans)
 	}
 }
+
+func TestPanelUsageFactorMultipliesWhatReachesRebecca(t *testing.T) {
+	e := newEnv(t, alice())
+	e.engine.Opt.UsageFactor = 2
+	e.run(t)
+	e.panel.use("alice", 3*gb)
+	stats := e.run(t)
+	if stats.UsageBytes != 6*gb || e.rebecca.users[1].UsedTraffic != 11*gb {
+		t.Fatalf("factor 2: stats=%+v rebecca used=%d", stats, e.rebecca.users[1].UsedTraffic)
+	}
+	if st := e.state.rows[1]; st.PanelBaseline != 3*gb { // the panel's own counter is tracked unscaled
+		t.Fatalf("baseline %d", st.PanelBaseline)
+	}
+	e.engine.Opt.UsageFactor = 0.5
+	e.panel.use("alice", 2*gb)
+	e.run(t)
+	if e.rebecca.users[1].UsedTraffic != 12*gb {
+		t.Fatalf("factor 0.5: rebecca used=%d", e.rebecca.users[1].UsedTraffic)
+	}
+}

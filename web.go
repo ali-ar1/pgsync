@@ -30,10 +30,11 @@ type monitor struct {
 	logs    []logLine     // newest last
 	total   syncer.Stats  // sums since start
 	ok, bad int
-	sub     *subWatch      // nil outside "run"
-	auto    *autoReplace   // nil outside "run"
-	engine  *syncer.Engine // for the cleanup page; nil outside "run"
-	syncMu  sync.Mutex     // held by a sync cycle and by a cleanup delete
+	sub     *subWatch    // nil outside "run"
+	auto    *autoReplace // nil outside "run"
+	pool    *panelPool   // the PasarGuard panels and their sync engines
+	envPath string
+	syncMu  sync.Mutex // held by a sync cycle and by a cleanup delete
 	cleanup cleanupState
 }
 
@@ -165,17 +166,18 @@ func (m *monitor) record(stats syncer.Stats, err error) {
 }
 
 type snapshot struct {
-	Started time.Time
-	Uptime  string
-	Panel   string
-	OK, Bad int
-	Total   syncer.Stats
-	Last    *cycleRecord
-	Cycles  []cycleRecord // newest first
-	Logs    []logLine     // newest first
-	Now     time.Time
-	Sub     *subSnapshot
-	Auto    *autoView
+	Started   time.Time
+	Uptime    string
+	Panel     string
+	OK, Bad   int
+	Total     syncer.Stats
+	Last      *cycleRecord
+	Cycles    []cycleRecord // newest first
+	Logs      []logLine     // newest first
+	Now       time.Time
+	Sub       *subSnapshot
+	Auto      *autoView
+	PanelList []panelConf
 }
 
 func (m *monitor) snapshot() snapshot {
@@ -192,6 +194,14 @@ func (m *monitor) snapshot() snapshot {
 	if len(s.Cycles) > 0 {
 		last := s.Cycles[0]
 		s.Last = &last
+	}
+	if m.pool != nil {
+		s.PanelList = m.pool.list()
+		names := make([]string, len(s.PanelList))
+		for i, p := range s.PanelList {
+			names[i] = p.label()
+		}
+		s.Panel = strings.Join(names, ", ")
 	}
 	if m.sub != nil {
 		sub := m.sub.snapshot(s.Now)
@@ -210,6 +220,7 @@ type autoPage struct {
 	Err     string
 	Hosts   []autoRow
 	Configs []configStat // the configs of the current window, as a reference
+	Panels  []panelConf
 }
 
 type autoRow struct {
@@ -217,6 +228,7 @@ type autoRow struct {
 	Remark       string
 	Current      string // Host values now
 	CurrentAddrs string // addresses (IPs) now
+	Panel        int
 	Config       int    // 0 = not mapped
 	Mode         string // host | ip | both
 	Names        []string
@@ -238,7 +250,7 @@ func basicAuth(user, pass string, next http.Handler) http.Handler {
 
 // configNames is the names config #index carries now (current window, else
 // the previous one), which automatic replacement follows if the order changes.
-func (m *monitor) configNames(index int) []string {
+func (m *monitor) configNames(panel, index int) []string {
 	if m.sub == nil {
 		return nil
 	}
@@ -249,7 +261,7 @@ func (m *monitor) configNames(index int) []string {
 	}
 	for _, w := range windows {
 		for _, c := range w.Configs {
-			if c.Index == index && len(c.Names) > 0 {
+			if c.Panel == panel && c.Index == index && len(c.Names) > 0 {
 				return c.Names
 			}
 		}
@@ -287,6 +299,9 @@ func (m *monitor) handler(user, pass string) http.Handler {
 		page := autoPage{}
 		view := m.auto.snapshot()
 		page.Enabled = view.Enabled
+		if m.pool != nil {
+			page.Panels = m.pool.list()
+		}
 		m.auto.mu.Lock()
 		mapping := m.auto.mapping
 		m.auto.mu.Unlock()
@@ -300,7 +315,7 @@ func (m *monitor) handler(user, pass string) http.Handler {
 				t.Mode = modeHost
 			}
 			page.Hosts = append(page.Hosts, autoRow{ID: h.ID, Remark: h.Remark, Current: strings.Join(h.Hosts, ","),
-				CurrentAddrs: strings.Join(h.Addrs, ","), Config: t.Config, Mode: t.Mode, Names: t.Names})
+				CurrentAddrs: strings.Join(h.Addrs, ","), Panel: max(t.Panel, 1), Config: t.Config, Mode: t.Mode, Names: t.Names})
 		}
 		if m.sub != nil {
 			page.Configs = m.sub.snapshot(time.Now()).Cur.Configs
@@ -341,12 +356,16 @@ func (m *monitor) handler(user, pass string) http.Handler {
 				http.Error(w, fmt.Sprintf("bad mode %q for host %s", mode, idText), http.StatusBadRequest)
 				return
 			}
-			mapping[id] = autoTarget{Config: config, Mode: mode, Names: m.configNames(config)}
+			panel, _ := strconv.Atoi(r.PostFormValue("panel" + idText))
+			if panel < 1 {
+				panel = 1
+			}
+			mapping[id] = autoTarget{Panel: panel, Config: config, Mode: mode, Names: m.configNames(panel, config)}
 		}
 		m.auto.mu.Lock()
 		for id, t := range mapping {
 			// No names seen for that number yet: keep the ones saved before for it.
-			if old, ok := m.auto.mapping[id]; ok && len(t.Names) == 0 && old.Config == t.Config {
+			if old, ok := m.auto.mapping[id]; ok && len(t.Names) == 0 && old.Config == t.Config && max(old.Panel, 1) == t.Panel {
 				t.Names = old.Names
 				mapping[id] = t
 			}
@@ -365,6 +384,7 @@ func (m *monitor) handler(user, pass string) http.Handler {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
 	m.cleanupHandlers(mux)
+	m.panelHandlers(mux)
 	mux.HandleFunc("GET /sub", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = subFormTemplate.Execute(w, m.snapshot())
@@ -387,10 +407,25 @@ func (m *monitor) handler(user, pass string) http.Handler {
 			return
 		}
 		var urls [subSlots]string
+		var panels [subSlots]int
+		known := map[int]bool{1: true}
+		if m.pool != nil {
+			for _, p := range m.pool.list() {
+				known[p.ID] = true
+			}
+		}
 		for i := range urls {
 			urls[i] = r.PostFormValue(fmt.Sprintf("url%d", i+1))
+			panels[i], _ = strconv.Atoi(r.PostFormValue(fmt.Sprintf("panel%d", i+1)))
+			if panels[i] == 0 {
+				panels[i] = 1
+			}
+			if !known[panels[i]] {
+				http.Error(w, fmt.Sprintf("subscription %d: unknown panel %d", i+1, panels[i]), http.StatusBadRequest)
+				return
+			}
 		}
-		changed, err := m.sub.setURLs(urls, time.Now())
+		changed, err := m.sub.setURLs(urls, panels, time.Now())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -514,13 +549,13 @@ tr.err td{background:#fdecea}
 {{with .Auto}}
 <h2>Automatic replacement · {{if .Enabled}}<span class="good">on</span>{{else}}off{{end}} · {{.Mapped}} hosts mapped · <a href="/auto">settings</a></h2>
 {{if .Results}}<p><small>Last check {{clock .Last}} · window {{.Window}}</small></p>
-<table><tr><th>Rebecca host</th><th>Config #</th><th>Replaces</th><th>Result</th><th>Hosts now</th><th>IPs now</th></tr>
-{{range .Results}}<tr{{if autoBad .Status}} class="err"{{end}}><td>{{if .HostID}}{{.HostID}} · {{.Remark}}{{end}}</td><td>{{if .Config}}{{.Config}}{{end}}</td><td>{{.Mode}}</td><td>{{.Status}}</td><td><small>{{.Hosts}}</small></td><td><small>{{.Addrs}}</small></td></tr>
+<table><tr><th>Rebecca host</th><th>Panel · config #</th><th>Replaces</th><th>Result</th><th>Hosts now</th><th>IPs now</th></tr>
+{{range .Results}}<tr{{if autoBad .Status}} class="err"{{end}}><td>{{if .HostID}}{{.HostID}} · {{.Remark}}{{end}}</td><td>{{if .Config}}{{.PanelName}} · #{{.Config}}{{end}}</td><td>{{.Mode}}</td><td>{{.Status}}</td><td><small>{{.Hosts}}</small></td><td><small>{{.Addrs}}</small></td></tr>
 {{end}}</table>
 {{else if .Enabled}}<p>Waiting for the current 7-minute window to end.</p>{{end}}
 {{end}}
 
-<p><a href="/cleanup">PasarGuard cleanup</a> · delete PasarGuard users that are not in Rebecca</p>
+<p><a href="/panels">PasarGuard panels</a> · <a href="/cleanup">PasarGuard cleanup</a> · delete PasarGuard users that are not in Rebecca</p>
 
 <h2>Recent cycles</h2>
 <table><tr><th>Time</th><th>Duration</th><th>Rebecca</th><th>Panel</th><th>Created</th><th>Adopted</th><th>Updated</th><th>Disabled</th><th>Resets</th><th>Usage</th><th>Errors</th><th>Result</th></tr>
@@ -566,12 +601,12 @@ setInterval(async () => {
 }, 15000);
 </script>
 </body></html>
-{{define "sources"}}<table style="margin-bottom:10px"><tr><th>#</th><th>Subscription</th><th>Status</th><th>Fetches OK</th><th>Failed</th><th>Configs now</th><th>Min–max</th></tr>
-{{range $i, $s := .Sources}}{{if or $s.Sub $s.Fetches $s.Failed}}<tr{{if $s.LastErr}} class="err"{{end}}><td>{{inc $i}}</td><td>{{$s.Sub}}</td><td>{{if $s.LastErr}}<span class="bad">{{$s.LastErr}}</span>{{else if $s.Fetches}}<span class="good">OK</span>{{else}}waiting{{end}}</td><td>{{$s.Fetches}}</td><td>{{$s.Failed}}</td><td>{{$s.LastConfigs}}</td><td>{{$s.MinConfigs}}–{{$s.MaxConfigs}}</td></tr>{{end}}{{end}}
+{{define "sources"}}<table style="margin-bottom:10px"><tr><th>#</th><th>Panel</th><th>Subscription</th><th>Status</th><th>Fetches OK</th><th>Failed</th><th>Configs now</th><th>Min–max</th></tr>
+{{range $i, $s := .Sources}}{{if or $s.Sub $s.Fetches $s.Failed}}<tr{{if $s.LastErr}} class="err"{{end}}><td>{{inc $i}}</td><td>{{$s.PanelName}}</td><td>{{$s.Sub}}</td><td>{{if $s.LastErr}}<span class="bad">{{$s.LastErr}}</span>{{else if $s.Fetches}}<span class="good">OK</span>{{else}}waiting{{end}}</td><td>{{$s.Fetches}}</td><td>{{$s.Failed}}</td><td>{{$s.LastConfigs}}</td><td>{{$s.MinConfigs}}–{{$s.MaxConfigs}}</td></tr>{{end}}{{end}}
 </table><p><small>{{len .Configs}} configs · {{.HostCount}} distinct hosts</small></p>{{end}}
-{{define "hosts"}}<table><tr><th>#</th><th>Config names</th><th>Total</th><th>Hosts (count)</th></tr>
-{{range .}}<tr><td>{{.Index}}</td><td>{{range .Names}}<div>{{.}}</div>{{end}}</td><td>{{.Count}}</td><td>{{if .Copy}}<button type="button" class="copy" data-copy="{{.Copy}}">Copy</button>{{end}}{{range .Hosts}}<div>{{.Host}} <b>×{{.Count}}</b></div>{{end}}{{if .More}}<div><small>+{{.More}} more</small></div>{{end}}</td></tr>
-{{else}}<tr><td colspan="4">nothing yet</td></tr>{{end}}</table>{{end}}`))
+{{define "hosts"}}<table><tr><th>Panel</th><th>#</th><th>Config names</th><th>Total</th><th>Hosts (count)</th></tr>
+{{range .}}<tr><td>{{.PanelName}}</td><td>{{.Index}}</td><td>{{range .Names}}<div>{{.}}</div>{{end}}</td><td>{{.Count}}</td><td>{{if .Copy}}<button type="button" class="copy" data-copy="{{.Copy}}">Copy</button>{{end}}{{range .Hosts}}<div>{{.Host}} <b>×{{.Count}}</b></div>{{end}}{{if .More}}<div><small>+{{.More}} more</small></div>{{end}}</td></tr>
+{{else}}<tr><td colspan="5">nothing yet</td></tr>{{end}}</table>{{end}}`))
 
 var autoTemplate = template.Must(template.New("auto").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -585,10 +620,10 @@ input[type=number]{width:70px;padding:4px}button{font:inherit;padding:4px 10px;c
 {{if .Err}}<p class="bad"><b>Could not read Rebecca hosts:</b> {{.Err}}</p>{{end}}
 <form method="post" action="/auto">
 <p><label><input type="checkbox" name="enabled" value="1"{{if .Enabled}} checked{{end}}> <b>Automatic replacement on</b></label></p>
-<table><tr><th>ID</th><th>Rebecca host (active)</th><th>Host values now</th><th>IPs now</th><th>Config # and what to replace</th></tr>
+<table><tr><th>ID</th><th>Rebecca host (active)</th><th>Host values now</th><th>IPs now</th><th>Panel, config # and what to replace</th></tr>
 {{range .Hosts}}<tr><td>{{.ID}}</td><td>{{.Remark}}</td><td><small>{{.Current}}</small></td><td><small>{{.CurrentAddrs}}</small></td><td>
 <button type="button" class="add"{{if .Config}} hidden{{end}}>+</button>
-<span class="pick"{{if not .Config}} hidden{{end}}><input type="number" min="1" name="map{{.ID}}" value="{{if .Config}}{{.Config}}{{end}}"> <button type="button" class="rm" title="remove">×</button>
+<span class="pick"{{if not .Config}} hidden{{end}}>{{$row := .}}<select name="panel{{.ID}}">{{range $.Panels}}<option value="{{.ID}}"{{if eq .ID $row.Panel}} selected{{end}}>{{.ID}} · {{if .Name}}{{.Name}}{{else}}{{.URL}}{{end}}</option>{{end}}</select> <input type="number" min="1" name="map{{.ID}}" value="{{if .Config}}{{.Config}}{{end}}"> <button type="button" class="rm" title="remove">×</button>
 <br><label><input type="radio" name="mode{{.ID}}" value="host"{{if eq .Mode "host"}} checked{{end}}> Host</label>
 <label><input type="radio" name="mode{{.ID}}" value="ip"{{if eq .Mode "ip"}} checked{{end}}> IP only</label>
 <label><input type="radio" name="mode{{.ID}}" value="both"{{if eq .Mode "both"}} checked{{end}}> IP + Host</label>
@@ -598,8 +633,8 @@ input[type=number]{width:70px;padding:4px}button{font:inherit;padding:4px 10px;c
 <p><button type="submit">Save</button> &nbsp;<a href="/">back</a></p>
 </form>
 {{if .Configs}}<h3>Config numbers (current window)</h3>
-<table><tr><th>#</th><th>Names</th><th>Hosts so far</th><th>IPs so far</th></tr>
-{{range .Configs}}<tr><td>{{.Index}}</td><td>{{range .Names}}<div>{{.}}</div>{{end}}</td><td><small>{{.Copy}}</small></td><td><small>{{.Addrs}}</small></td></tr>{{end}}</table>{{end}}
+<table><tr><th>Panel</th><th>#</th><th>Names</th><th>Hosts so far</th><th>IPs so far</th></tr>
+{{range .Configs}}<tr><td>{{.PanelName}}</td><td>{{.Index}}</td><td>{{range .Names}}<div>{{.}}</div>{{end}}</td><td><small>{{.Copy}}</small></td><td><small>{{.Addrs}}</small></td></tr>{{end}}</table>{{end}}
 <script>
 document.addEventListener("click", (e) => {
   const cell = e.target.closest("td");
@@ -623,9 +658,10 @@ var subFormTemplate = template.Must(template.New("sub").Funcs(template.FuncMap{"
 <style>body{font:14px system-ui,sans-serif;max-width:700px;margin:40px auto;padding:0 20px}input{width:100%;padding:8px;font:inherit;box-sizing:border-box}button{margin-top:10px;padding:8px 16px;font:inherit}</style>
 </head><body>
 <h2>Subscriptions to monitor</h2>
-<p>Subscription 1 is fetched every 20 seconds, 2 every 30, 3 every 40 and 4 every 50; config hosts of all of them are counted together per 7-minute window. Changing any closes the current window (kept in history) and starts a new one. Leave a field empty to turn it off.</p>
+<p>Subscription 1 is fetched every 20 seconds, 2 every 30, 3 every 40 and 4 every 50; each belongs to a PasarGuard panel; the subscriptions of the same panel are counted together per 7-minute window (config numbers per panel). Changing any closes the current window (kept in history) and starts a new one. Leave a field empty to turn it off.</p>
 <form method="post" action="/sub">
-{{with .Sub}}{{range $i, $u := .URLs}}<p><label for="url{{inc $i}}">Subscription {{inc $i}}</label>
+{{$all := .PanelList}}{{with .Sub}}{{$sub := .}}{{range $i, $u := .URLs}}<p><label for="url{{inc $i}}">Subscription {{inc $i}}</label>
+<select name="panel{{inc $i}}">{{range $all}}<option value="{{.ID}}"{{if eq .ID (index $sub.Panels $i)}} selected{{end}}>{{.ID}} · {{if .Name}}{{.Name}}{{else}}{{.URL}}{{end}}</option>{{end}}</select>
 <input id="url{{inc $i}}" name="url{{inc $i}}" type="url" value="{{$u}}" placeholder="https://panel.example/sub/..."></p>
 {{end}}{{end}}<button type="submit">Save</button> &nbsp;<a href="/">back</a>
 </form></body></html>`))
