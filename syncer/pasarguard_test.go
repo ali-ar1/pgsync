@@ -2,9 +2,11 @@ package syncer
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -348,19 +350,29 @@ func TestListUsersOnGatewayThatHangsOnSortAndRejectsBigPages(t *testing.T) {
 func TestPanelClientUsesHTTP1(t *testing.T) {
 	var proto atomic.Value
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		proto.Store(r.Proto)
+		proto.Store(r.Proto + " alpn=" + r.TLS.NegotiatedProtocol)
 		fmt.Fprint(w, `{"access_token":"t"}`)
 	}))
+	var conns atomic.Int32
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			conns.Add(1)
+		}
+	}
 	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}} // like a real server: both on offer
 	srv.StartTLS()
 	defer srv.Close()
 	c := NewPanelClient(srv.URL, "a", "b")
 	tr := c.HTTP.Transport.(*http.Transport)
-	tr.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	tr.TLSClientConfig.RootCAs = srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 	if err := c.Login(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := proto.Load(); got != "HTTP/1.1" {
+	if got := proto.Load(); got != "HTTP/1.1 alpn=http/1.1" {
 		t.Fatalf("panel reached over %v", got)
+	}
+	if err := c.Login(context.Background()); err != nil || conns.Load() != 2 {
+		t.Fatalf("second request reused a connection: %v conns=%d", err, conns.Load())
 	}
 }

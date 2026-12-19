@@ -3,6 +3,7 @@ package syncer
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,12 +52,15 @@ func (e *APIError) Error() string {
 // NewPanelClient builds a client with sane defaults.
 func NewPanelClient(baseURL, username, password string) *PanelClient {
 	// HTTP/1.1 only: some resellers' gateways answer one request per HTTP/2
-	// connection and leave the rest hanging; parallel requests then each get
-	// their own connection.
+	// connection and leave the rest hanging. A fresh connection per request:
+	// the same gateways drop idle ones silently, and a POST on a dropped
+	// connection fails with EOF (Go retries only idempotent requests).
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Protocols = new(http.Protocols)
 	transport.Protocols.SetHTTP1(true)
-	transport.MaxIdleConnsPerHost = 32
+	transport.DisableKeepAlives = true
+	// Ask for http/1.1 by name: without ALPN such gateways answer in HTTP/2 anyway.
+	transport.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
 	return &PanelClient{
 		BaseURL:  strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		Username: username,
