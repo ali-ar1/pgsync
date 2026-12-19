@@ -305,3 +305,38 @@ func TestListUsersShrinksPagesOnTimeout(t *testing.T) {
 		t.Fatalf("next call did not start small: %v %v", err, first)
 	}
 }
+
+// A reseller gateway that hangs on the sort parameter and rejects big pages.
+func TestListUsersOnGatewayThatHangsOnSortAndRejectsBigPages(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/admin/token" {
+			fmt.Fprint(w, `{"access_token":"t"}`)
+			return
+		}
+		q := r.URL.Query()
+		if q.Get("sort") != "" {
+			time.Sleep(300 * time.Millisecond) // never answers in time
+			return
+		}
+		var start, n int
+		fmt.Sscan(q.Get("offset"), &start)
+		fmt.Sscan(q.Get("limit"), &n)
+		if n > 40 {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			fmt.Fprint(w, `{"detail":"صفحه معتبر نیست."}`)
+			return
+		}
+		var users []string
+		for i := start; i < start+n && i < 54; i++ {
+			users = append(users, fmt.Sprintf(`{"id":%d,"username":"u%d"}`, i+1, i))
+		}
+		fmt.Fprintf(w, `{"users":[%s],"total":54}`, strings.Join(users, ","))
+	}))
+	defer srv.Close()
+	c := NewPanelClient(srv.URL, "a", "b")
+	c.HTTP.Timeout = 100 * time.Millisecond
+	users, err := c.ListUsers(context.Background())
+	if err != nil || len(users) != 54 || !c.noSort.Load() {
+		t.Fatalf("err=%v n=%d noSort=%v page=%d", err, len(users), c.noSort.Load(), c.slowPage.Load())
+	}
+}

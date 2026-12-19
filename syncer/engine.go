@@ -17,6 +17,7 @@ type Options struct {
 	DataLimit   int64   // bytes given to every PasarGuard user (e.g. 300 GB)
 	ResetAt     int64   // reset PasarGuard usage once it reaches this many bytes
 	Concurrency int     // parallel PasarGuard calls
+	MaxCreates  int     // new PasarGuard users per cycle (0 = no limit); the rest wait for the next cycle
 	DryRun      bool    // plan only: no API writes, no DB writes
 	UsageFactor float64 // this panel's usage is multiplied by it before it reaches Rebecca (0 = 1)
 	Logf        func(format string, args ...any)
@@ -215,6 +216,7 @@ func (e *Engine) RunOnce(ctx context.Context) (Stats, error) {
 		}
 	}
 	tasks := make([]*task, 0, len(rbUsers))
+	creates := 0
 
 	for _, rb := range rbUsers {
 		if rb.UUID == "" || strings.TrimSpace(rb.Username) == "" {
@@ -267,6 +269,11 @@ func (e *Engine) RunOnce(ctx context.Context) (Stats, error) {
 				stats.Skipped++
 				continue
 			}
+			if e.Opt.MaxCreates > 0 && creates >= e.Opt.MaxCreates {
+				stats.Skipped++ // a slow panel is filled over several cycles, not flooded
+				continue
+			}
+			creates++
 			t.create = true
 			tasks = append(tasks, t)
 			continue

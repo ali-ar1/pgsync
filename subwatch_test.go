@@ -127,7 +127,7 @@ func TestPanelStateSurvivesRestart(t *testing.T) {
 
 	m := newMonitor("p")
 	m.sub = newSubWatch(envPath, urls, [subSlots]int{}, now)
-	m.record(syncer.Stats{RebeccaUsers: 18109, Created: 2}, nil)
+	m.record("", syncer.Stats{RebeccaUsers: 18109, Created: 2}, nil)
 	m.logf("update %q failed: %v", "ali", "timeout")
 	m.sub.add(now, [subSlots]*fetchResult{res(subConfig{Host: "h1", Name: "A"})})
 	if err := m.save(statePath); err != nil {

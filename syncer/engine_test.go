@@ -3,6 +3,7 @@ package syncer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -688,5 +689,20 @@ func TestPanelUsageFactorMultipliesWhatReachesRebecca(t *testing.T) {
 	e.run(t)
 	if e.rebecca.users[1].UsedTraffic != 12*gb {
 		t.Fatalf("factor 0.5: rebecca used=%d", e.rebecca.users[1].UsedTraffic)
+	}
+}
+
+func TestMaxCreatesSpreadsNewUsersOverCycles(t *testing.T) {
+	var users []RebeccaUser
+	for i := int64(1); i <= 5; i++ {
+		users = append(users, RebeccaUser{ID: i, Username: fmt.Sprintf("u%d", i), Status: "active", UUID: fmt.Sprintf("00000000-0000-0000-0000-00000000000%d", i)})
+	}
+	e := newEnv(t, users...)
+	e.engine.Opt.MaxCreates = 2
+	for _, want := range []int{2, 4, 5} {
+		e.run(t)
+		if len(e.panel.users) != want {
+			t.Fatalf("after a cycle: %d panel users, want %d", len(e.panel.users), want)
+		}
 	}
 }

@@ -54,7 +54,7 @@ func NewPanelClient(baseURL, username, password string) *PanelClient {
 		BaseURL:  strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		Username: username,
 		Password: password,
-		HTTP:     &http.Client{Timeout: 30 * time.Second},
+		HTTP:     &http.Client{Timeout: 60 * time.Second},
 		PageSize: 500,
 	}
 }
@@ -237,7 +237,7 @@ func formatExpire(unix int64) any {
 }
 
 // minPage is the smallest page ListUsers shrinks to on timeouts.
-const minPage = 50
+const minPage = 5
 
 // ListUsers pages through every PasarGuard user.
 func (c *PanelClient) ListUsers(ctx context.Context) ([]PanelUser, error) {
@@ -265,15 +265,25 @@ func (c *PanelClient) ListUsers(ctx context.Context) ([]PanelUser, error) {
 			query += "&sort=created_at"
 		}
 		err := c.do(ctx, http.MethodGet, query, nil, &page)
-		var apiErr *APIError
-		if err != nil && sorted && offset == 0 && errors.As(err, &apiErr) &&
-			(apiErr.Status == http.StatusBadRequest || apiErr.Status == http.StatusUnprocessableEntity) {
-			c.noSort.Store(true) // older panel: list unsorted as before
-			err = c.do(ctx, http.MethodGet, path, nil, &page)
+		timedOut := func(err error) bool {
+			var netErr net.Error
+			return errors.As(err, &netErr) && netErr.Timeout() && ctx.Err() == nil
 		}
-		var netErr net.Error
-		if err != nil && pageSize > minPage && errors.As(err, &netErr) && netErr.Timeout() && ctx.Err() == nil {
-			// A slow panel can't build a big page in time: retry this page smaller.
+		var apiErr *APIError
+		rejected := errors.As(err, &apiErr) && (apiErr.Status == http.StatusBadRequest || apiErr.Status == http.StatusUnprocessableEntity)
+		if err != nil && sorted && offset == 0 && (rejected || timedOut(err)) {
+			// Older panels reject the sort parameter; some resellers' gateways
+			// never answer a request with a parameter they don't know.
+			c.noSort.Store(true)
+			wasTimeout := timedOut(err)
+			err = c.do(ctx, http.MethodGet, path, nil, &page)
+			if wasTimeout && timedOut(err) {
+				c.noSort.Store(false) // just slow, not the sort: keep sorting
+			}
+		}
+		tooBig := timedOut(err) || (errors.As(err, &apiErr) && apiErr.Status == http.StatusUnprocessableEntity)
+		if err != nil && tooBig && pageSize > minPage {
+			// The panel can't (or won't) build a page this big: retry it smaller.
 			pageSize = max(pageSize/2, minPage)
 			c.slowPage.Store(int64(pageSize))
 			offset -= pageSize // the loop step adds it back: same offset, smaller page

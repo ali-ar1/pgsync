@@ -124,7 +124,7 @@ func TestPanelsSaveLoadAndRunEveryPanel(t *testing.T) {
 	envPath := newTestEnv(t)
 	list := []panelConf{
 		{ID: 1, Name: "main", URL: "https://a.example", User: "u", Pass: "p", Factor: 1},
-		{ID: 3, Name: "two", URL: "https://b.example", User: "u2", Pass: "p2", Factor: 2.5},
+		{ID: 3, Name: "two", URL: "https://b.example", User: "u2", Pass: "p2", Factor: 2.5, Parallel: 1},
 	}
 	if err := savePanels(envPath, list); err != nil {
 		t.Fatal(err)
@@ -236,5 +236,50 @@ func TestPanelsPageTestsLoginAndSaves(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `name="url_new"`) {
 		t.Fatalf("panels page %d", rec.Code)
+	}
+}
+
+func TestSlowPanelDoesNotHoldUpOthers(t *testing.T) {
+	fast := &syncer.Engine{}
+	slow := &syncer.Engine{}
+	pool := &panelPool{confs: []panelConf{{ID: 1, Name: "fast"}, {ID: 2, Name: "slow"}},
+		newEngine: func(_ context.Context, p panelConf) (*syncer.Engine, error) {
+			if p.ID == 2 {
+				return slow, nil
+			}
+			return fast, nil
+		}}
+	release := make(chan struct{})
+	var mu sync.Mutex
+	runs := map[string]int{}
+	run := func(e *syncer.Engine) (syncer.Stats, error) {
+		if e == slow {
+			<-release
+			return syncer.Stats{}, errors.New("timeout")
+		}
+		return syncer.Stats{Created: 1}, nil
+	}
+	var errs []string
+	done := func(p panelConf, s syncer.Stats, err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		runs[p.label()]++
+		if err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
+	for i := 0; i < 3; i++ {
+		pool.startDue(context.Background(), run, done)
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	if runs["fast"] != 3 || runs["slow"] != 0 {
+		t.Fatalf("while slow runs: %v", runs)
+	}
+	mu.Unlock()
+	close(release)
+	pool.wait()
+	if runs["slow"] != 1 || len(errs) != 1 || errs[0] != "slow: timeout" {
+		t.Fatalf("slow panel: runs=%v errs=%v", runs, errs)
 	}
 }

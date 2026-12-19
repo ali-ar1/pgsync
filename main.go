@@ -10,6 +10,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"database/sql"
@@ -33,37 +34,38 @@ import (
 )
 
 const (
-	keyStateHost   = "STATE_DB_HOST"
-	keyStatePort   = "STATE_DB_PORT"
-	keyStateName   = "STATE_DB_NAME"
-	keyStateUser   = "STATE_DB_USER"
-	keyStatePass   = "STATE_DB_PASS"
-	keyPanelURL    = "PG_URL"
-	keyPanelUser   = "PG_USER"
-	keyPanelPass   = "PG_PASS"
-	keyPanelName   = "PG_NAME"
-	keyPanelFactor = "PG_FACTOR" // usage multiplier of panel 1
-	keyPanels      = "PANELS"    // the other PasarGuard panels, JSON
-	keyRebHost     = "REBECCA_DB_HOST"
-	keyRebPort     = "REBECCA_DB_PORT"
-	keyRebName     = "REBECCA_DB_NAME"
-	keyRebUser     = "REBECCA_DB_USER"
-	keyRebPass     = "REBECCA_DB_PASS"
-	keyInterval    = "SYNC_INTERVAL_SECONDS"
-	keyLimitGB     = "PG_DATA_LIMIT_GB"
-	keyResetGB     = "PG_RESET_AT_GB"
-	keyConcurrency = "CONCURRENCY"
-	keyWebPort     = "WEB_PORT"
-	keyWebCert     = "WEB_CERT_FILE"
-	keyWebKey      = "WEB_KEY_FILE"
-	keyWebUser     = "WEB_USER"
-	keyWebPass     = "WEB_PASS"
-	keySubURL      = "SUB_URL"
-	keySubURL2     = "SUB_URL_2"
-	keySubURL3     = "SUB_URL_3"
-	keySubURL4     = "SUB_URL_4"
-	keyAutoReplace = "AUTO_REPLACE"
-	keyAutoMap     = "AUTO_REPLACE_MAP" // rebeccaHostID:configNumber,...
+	keyStateHost     = "STATE_DB_HOST"
+	keyStatePort     = "STATE_DB_PORT"
+	keyStateName     = "STATE_DB_NAME"
+	keyStateUser     = "STATE_DB_USER"
+	keyStatePass     = "STATE_DB_PASS"
+	keyPanelURL      = "PG_URL"
+	keyPanelUser     = "PG_USER"
+	keyPanelPass     = "PG_PASS"
+	keyPanelName     = "PG_NAME"
+	keyPanelFactor   = "PG_FACTOR"   // usage multiplier of panel 1
+	keyPanels        = "PANELS"      // the other PasarGuard panels, JSON
+	keyPanelParallel = "PG_PARALLEL" // parallel requests to panel 1 (0 = CONCURRENCY)
+	keyRebHost       = "REBECCA_DB_HOST"
+	keyRebPort       = "REBECCA_DB_PORT"
+	keyRebName       = "REBECCA_DB_NAME"
+	keyRebUser       = "REBECCA_DB_USER"
+	keyRebPass       = "REBECCA_DB_PASS"
+	keyInterval      = "SYNC_INTERVAL_SECONDS"
+	keyLimitGB       = "PG_DATA_LIMIT_GB"
+	keyResetGB       = "PG_RESET_AT_GB"
+	keyConcurrency   = "CONCURRENCY"
+	keyWebPort       = "WEB_PORT"
+	keyWebCert       = "WEB_CERT_FILE"
+	keyWebKey        = "WEB_KEY_FILE"
+	keyWebUser       = "WEB_USER"
+	keyWebPass       = "WEB_PASS"
+	keySubURL        = "SUB_URL"
+	keySubURL2       = "SUB_URL_2"
+	keySubURL3       = "SUB_URL_3"
+	keySubURL4       = "SUB_URL_4"
+	keyAutoReplace   = "AUTO_REPLACE"
+	keyAutoMap       = "AUTO_REPLACE_MAP" // rebeccaHostID:configNumber,...
 
 	defaultPanelURL   = "https://osirus.videobazi.com"
 	rebeccaEnvFile    = "/opt/rebecca/.env"
@@ -71,11 +73,13 @@ const (
 	defaultLimitGB    = "300"
 	defaultResetGB    = "250"
 	defaultConcurrent = "8"
+
+	maxCreatesPerCycle = 50 // new users per panel per cycle; a new panel fills up over several cycles
 )
 
 var envOrder = []string{
 	keyStateHost, keyStatePort, keyStateName, keyStateUser, keyStatePass,
-	keyPanelURL, keyPanelUser, keyPanelPass, keyPanelName, keyPanelFactor, keyPanels,
+	keyPanelURL, keyPanelUser, keyPanelPass, keyPanelName, keyPanelFactor, keyPanelParallel, keyPanels,
 	keyRebHost, keyRebPort, keyRebName, keyRebUser, keyRebPass,
 	keyInterval, keyLimitGB, keyResetGB, keyConcurrency,
 	keyWebPort, keyWebCert, keyWebKey, keyWebUser, keyWebPass,
@@ -452,7 +456,8 @@ func run(ctx context.Context, envPath string, mode string) error {
 			Opt: syncer.Options{
 				DataLimit:   intSetting(v, keyLimitGB, 300) * gb,
 				ResetAt:     intSetting(v, keyResetGB, 250) * gb,
-				Concurrency: int(intSetting(v, keyConcurrency, 8)),
+				Concurrency: cmp.Or(p.Parallel, int(intSetting(v, keyConcurrency, 8))),
+				MaxCreates:  maxCreatesPerCycle,
 				DryRun:      mode == "dry-run",
 				UsageFactor: p.Factor,
 				Logf: func(format string, args ...any) {
@@ -494,13 +499,8 @@ func run(ctx context.Context, envPath string, mode string) error {
 	interval := time.Duration(intSetting(v, keyInterval, 60)) * time.Second
 	log.Printf("pgsync started: %d Rebecca users, %d panels, every %s", users, len(mon.pool.list()), interval)
 
-	cycle := func() {
-		cycleCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
-		defer cancel()
-		mon.syncMu.Lock() // a cleanup delete runs alone
-		stats, err := mon.pool.runAll(cycleCtx)
-		mon.syncMu.Unlock()
-		mon.record(stats, err)
+	report := func(panel string, stats syncer.Stats, err error) {
+		mon.record(panel, stats, err)
 		prefix := ""
 		if mode == "dry-run" {
 			prefix = "[dry-run, nothing changed] "
@@ -515,21 +515,29 @@ func run(ctx context.Context, envPath string, mode string) error {
 	}
 
 	if mode != "run" {
-		cycle()
+		cycleCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+		defer cancel()
+		stats, err := mon.pool.runAll(cycleCtx)
+		report("", stats, err)
 		return nil
 	}
+	// Each panel syncs on its own every interval; one still busy (a slow
+	// panel) is simply skipped until it finishes.
+	runOne := func(e *syncer.Engine) (syncer.Stats, error) {
+		cycleCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+		defer cancel()
+		mon.syncMu.RLock() // a cleanup delete runs alone
+		defer mon.syncMu.RUnlock()
+		return e.RunOnce(cycleCtx)
+	}
 	for {
-		started := time.Now()
-		cycle()
-		wait := interval - time.Since(started)
-		if wait < time.Second {
-			wait = time.Second
-		}
+		mon.pool.startDue(ctx, runOne, func(p panelConf, stats syncer.Stats, err error) { report(p.label(), stats, err) })
 		select {
 		case <-ctx.Done():
+			mon.pool.wait()
 			log.Printf("pgsync stopped")
 			return nil
-		case <-time.After(wait):
+		case <-time.After(interval):
 		}
 	}
 }

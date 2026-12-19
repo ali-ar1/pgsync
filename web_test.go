@@ -13,9 +13,9 @@ import (
 func TestMonitorPanel(t *testing.T) {
 	m := newMonitor("https://pg.example")
 	for i := 0; i < keepCycles+5; i++ {
-		m.record(syncer.Stats{Created: 1, UsageBytes: 1 << 30}, nil)
+		m.record("", syncer.Stats{Created: 1, UsageBytes: 1 << 30}, nil)
 	}
-	m.record(syncer.Stats{}, errors.New("read rebecca users: <boom>"))
+	m.record("", syncer.Stats{}, errors.New("read rebecca users: <boom>"))
 	m.logf("update %q failed: %v", "ali", "timeout")
 
 	s := m.snapshot()

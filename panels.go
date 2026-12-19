@@ -22,12 +22,13 @@ import (
 // PG_USER, PG_PASS); the others are kept as JSON in PANELS.
 
 type panelConf struct {
-	ID     int
-	Name   string
-	URL    string
-	User   string
-	Pass   string
-	Factor float64 // usage multiplier, 1 = normal
+	ID       int
+	Name     string
+	URL      string
+	User     string
+	Pass     string
+	Factor   float64 // usage multiplier, 1 = normal
+	Parallel int     // parallel requests to this panel (0 = the global CONCURRENCY); 1 for a slow panel
 }
 
 func (p panelConf) label() string {
@@ -46,7 +47,9 @@ func parseFactor(s string) float64 {
 }
 
 func loadPanels(v map[string]string) []panelConf {
-	list := []panelConf{{ID: 1, Name: v[keyPanelName], URL: v[keyPanelURL], User: v[keyPanelUser], Pass: v[keyPanelPass], Factor: parseFactor(v[keyPanelFactor])}}
+	parallel, _ := strconv.Atoi(v[keyPanelParallel])
+	list := []panelConf{{ID: 1, Name: v[keyPanelName], URL: v[keyPanelURL], User: v[keyPanelUser], Pass: v[keyPanelPass],
+		Factor: parseFactor(v[keyPanelFactor]), Parallel: max(parallel, 0)}}
 	var extra []panelConf
 	if json.Unmarshal([]byte(v[keyPanels]), &extra) == nil {
 		for _, p := range extra {
@@ -69,6 +72,7 @@ func savePanels(envPath string, list []panelConf) error {
 		if p.ID == 1 {
 			set[keyPanelName], set[keyPanelURL], set[keyPanelUser], set[keyPanelPass] = p.Name, p.URL, p.User, p.Pass
 			set[keyPanelFactor] = strconv.FormatFloat(p.Factor, 'f', -1, 64)
+			set[keyPanelParallel] = strconv.Itoa(p.Parallel)
 		} else {
 			extra = append(extra, p)
 		}
@@ -101,6 +105,8 @@ type panelPool struct {
 	mu        sync.Mutex
 	confs     []panelConf
 	entries   map[int]*poolEntry
+	running   map[int]bool // panels with a sync in progress
+	wg        sync.WaitGroup
 	newEngine func(context.Context, panelConf) (*syncer.Engine, error)
 }
 
@@ -170,6 +176,41 @@ func (p *panelPool) engine(ctx context.Context, id int) *syncer.Engine {
 	return nil
 }
 
+// startDue starts a sync on every panel that is not still syncing, each on
+// its own, so a slow panel never holds up the others. done gets each result.
+func (p *panelPool) startDue(ctx context.Context, run func(*syncer.Engine) (syncer.Stats, error), done func(panelConf, syncer.Stats, error)) {
+	entries, err := p.current(ctx)
+	if err != nil {
+		done(panelConf{Name: "panels"}, syncer.Stats{}, err)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.running == nil {
+		p.running = map[int]bool{}
+	}
+	for _, e := range entries {
+		if p.running[e.conf.ID] {
+			continue
+		}
+		p.running[e.conf.ID] = true
+		p.wg.Add(1)
+		go func(e *poolEntry) {
+			defer p.wg.Done()
+			stats, err := run(e.engine)
+			p.mu.Lock()
+			delete(p.running, e.conf.ID)
+			p.mu.Unlock()
+			if err != nil {
+				err = fmt.Errorf("%s: %w", e.conf.label(), err)
+			}
+			done(e.conf, stats, err)
+		}(e)
+	}
+}
+
+// wait blocks until every started sync has finished.
+func (p *panelPool) wait() { p.wg.Wait() }
+
 // runAll runs one sync cycle on every panel; a failing panel does not stop
 // the others.
 func (p *panelPool) runAll(ctx context.Context) (syncer.Stats, error) {
@@ -235,8 +276,9 @@ func (m *monitor) panelHandlers(mux *http.ServeMux) {
 		}
 		read := func(suffix string) panelConf {
 			f := func(k string) string { return strings.TrimSpace(r.PostFormValue(k + suffix)) }
+			parallel, _ := strconv.Atoi(f("parallel"))
 			return panelConf{Name: f("name"), URL: strings.TrimSuffix(strings.TrimRight(f("url"), "/"), "/dashboard"),
-				User: f("user"), Pass: r.PostFormValue("pass" + suffix), Factor: parseFactor(f("factor"))}
+				User: f("user"), Pass: r.PostFormValue("pass" + suffix), Factor: parseFactor(f("factor")), Parallel: max(parallel, 0)}
 		}
 		var list []panelConf
 		ids := make([]int, 0, len(old))
@@ -296,15 +338,17 @@ input{font:inherit;padding:4px;width:100%;box-sizing:border-box}input[type=check
 <h2>PasarGuard panels</h2>
 <p>Every Rebecca user is created and kept in sync on every panel below. Each panel's usage is added to the Rebecca user and its admin
 multiplied by the panel's factor (1 = normal, 2 = counted twice). Changed login details are tested before saving; leave the password empty to keep it.
-Removing a panel stops syncing it; its users stay on that panel.</p>
+Removing a panel stops syncing it; its users stay on that panel.
+Parallel = requests sent to the panel at the same time (0 = default); use 1 for a slow or reseller panel. At most 50 new users are created per panel per cycle, so a new panel fills up over several cycles.</p>
 <form method="post" action="/panels">
-<table><tr><th>#</th><th>Name</th><th>Address</th><th>Admin username</th><th>Admin password</th><th>Factor</th><th>Remove</th></tr>
+<table><tr><th>#</th><th>Name</th><th>Address</th><th>Admin username</th><th>Admin password</th><th>Factor</th><th>Parallel</th><th>Remove</th></tr>
 {{range .}}<tr><td>{{.ID}}</td>
 <td><input name="name{{.ID}}" value="{{.Name}}" placeholder="Panel {{.ID}}"></td>
 <td><input name="url{{.ID}}" type="url" value="{{.URL}}" required></td>
 <td><input name="user{{.ID}}" value="{{.User}}" required></td>
 <td><input name="pass{{.ID}}" type="password" placeholder="(unchanged)" autocomplete="new-password"></td>
 <td><input class="f" name="factor{{.ID}}" type="number" step="0.01" min="0.01" value="{{.Factor}}"></td>
+<td><input class="f" name="parallel{{.ID}}" type="number" min="0" value="{{.Parallel}}" title="0 = default"></td>
 <td>{{if ne .ID 1}}<input type="checkbox" name="remove{{.ID}}" value="1">{{end}}</td></tr>
 {{end}}
 <tr><td>new</td>
@@ -312,7 +356,8 @@ Removing a panel stops syncing it; its users stay on that panel.</p>
 <td><input name="url_new" type="url" placeholder="https://panel.example"></td>
 <td><input name="user_new"></td>
 <td><input name="pass_new" type="password" autocomplete="new-password"></td>
-<td><input class="f" name="factor_new" type="number" step="0.01" min="0.01" value="1"></td><td></td></tr>
+<td><input class="f" name="factor_new" type="number" step="0.01" min="0.01" value="1"></td>
+<td><input class="f" name="parallel_new" type="number" min="0" value="0"></td><td></td></tr>
 </table>
 <p><button type="submit">Save</button> &nbsp;<a href="/">back</a></p>
 </form>

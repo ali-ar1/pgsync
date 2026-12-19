@@ -34,7 +34,7 @@ type monitor struct {
 	auto    *autoReplace // nil outside "run"
 	pool    *panelPool   // the PasarGuard panels and their sync engines
 	envPath string
-	syncMu  sync.Mutex // held by a sync cycle and by a cleanup delete
+	syncMu  sync.RWMutex // read-held by each panel's sync, held alone by a cleanup delete
 	cleanup cleanupState
 }
 
@@ -50,6 +50,7 @@ type panelState struct {
 
 type cycleRecord struct {
 	At    time.Time
+	Panel string `json:",omitempty"`
 	Stats syncer.Stats
 	Err   string
 }
@@ -141,8 +142,8 @@ func (m *monitor) logf(format string, args ...any) {
 	m.mu.Unlock()
 }
 
-func (m *monitor) record(stats syncer.Stats, err error) {
-	rec := cycleRecord{At: time.Now(), Stats: stats}
+func (m *monitor) record(panel string, stats syncer.Stats, err error) {
+	rec := cycleRecord{At: time.Now(), Panel: panel, Stats: stats}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err != nil {
@@ -558,9 +559,9 @@ tr.err td{background:#fdecea}
 <p><a href="/panels">PasarGuard panels</a> · <a href="/cleanup">PasarGuard cleanup</a> · delete PasarGuard users that are not in Rebecca</p>
 
 <h2>Recent cycles</h2>
-<table><tr><th>Time</th><th>Duration</th><th>Rebecca</th><th>Panel</th><th>Created</th><th>Adopted</th><th>Updated</th><th>Disabled</th><th>Resets</th><th>Usage</th><th>Errors</th><th>Result</th></tr>
-{{range .Cycles}}<tr{{if or .Err .Stats.Errors}} class="err"{{end}}><td>{{clock .At}}</td><td>{{ms .Stats.Duration}}</td><td>{{.Stats.RebeccaUsers}}</td><td>{{.Stats.PanelUsers}}</td><td>{{.Stats.Created}}</td><td>{{.Stats.Adopted}}</td><td>{{.Stats.Modified}}</td><td>{{.Stats.Disabled}}</td><td>{{.Stats.Resets}}</td><td>{{.Stats.UsageUsers}} / {{gb .Stats.UsageBytes}}</td><td>{{.Stats.Errors}}</td><td>{{if .Err}}<span class="bad">{{.Err}}</span>{{else}}ok{{end}}</td></tr>
-{{else}}<tr><td colspan="12">none yet</td></tr>{{end}}
+<table><tr><th>Time</th><th>Panel</th><th>Duration</th><th>Rebecca</th><th>Panel</th><th>Created</th><th>Adopted</th><th>Updated</th><th>Disabled</th><th>Resets</th><th>Usage</th><th>Errors</th><th>Result</th></tr>
+{{range .Cycles}}<tr{{if or .Err .Stats.Errors}} class="err"{{end}}><td>{{clock .At}}</td><td>{{.Panel}}</td><td>{{ms .Stats.Duration}}</td><td>{{.Stats.RebeccaUsers}}</td><td>{{.Stats.PanelUsers}}</td><td>{{.Stats.Created}}</td><td>{{.Stats.Adopted}}</td><td>{{.Stats.Modified}}</td><td>{{.Stats.Disabled}}</td><td>{{.Stats.Resets}}</td><td>{{.Stats.UsageUsers}} / {{gb .Stats.UsageBytes}}</td><td>{{.Stats.Errors}}</td><td>{{if .Err}}<span class="bad">{{.Err}}</span>{{else}}ok{{end}}</td></tr>
+{{else}}<tr><td colspan="13">none yet</td></tr>{{end}}
 </table>
 
 <h2>Log (errors in red) <form method="post" action="/log/clear" style="display:inline"><button type="submit">Clear log</button></form></h2>
