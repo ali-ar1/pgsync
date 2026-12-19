@@ -315,7 +315,9 @@ func TestListUsersOnGatewayThatHangsOnSortAndRejectsBigPages(t *testing.T) {
 		}
 		q := r.URL.Query()
 		if q.Get("sort") != "" {
-			time.Sleep(300 * time.Millisecond) // never answers in time
+			fmt.Fprint(w, `{"users":[`) // starts the answer, then stalls past the timeout
+			w.(http.Flusher).Flush()
+			time.Sleep(300 * time.Millisecond)
 			return
 		}
 		var start, n int

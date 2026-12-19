@@ -129,8 +129,12 @@ func (c *PanelClient) do(ctx context.Context, method, path string, payload any, 
 		if err != nil {
 			return fmt.Errorf("pasarguard %s %s: %w", method, path, err)
 		}
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 		resp.Body.Close()
+		if readErr != nil {
+			// A body cut off by the timeout is a timeout, not a short page.
+			return fmt.Errorf("pasarguard %s %s: read body: %w", method, path, readErr)
+		}
 		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
 			if err := c.Login(ctx); err != nil {
 				return err
