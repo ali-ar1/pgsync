@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"sort"
 	"strings"
@@ -70,6 +71,18 @@ func PanelUsernames(rb RebeccaUser) []string {
 // strictUsername is for panels (resellers) that take only 3-32 letters,
 // digits and underscores: anything else becomes one "_".
 func strictUsername(name string, id int64) string {
+	suffix := fmt.Sprintf("_r%d", id)
+	return strictBase(name, 32-len(suffix)) + suffix
+}
+
+// randomUsername is the strict name with three random digits, for a name
+// the panel keeps refusing (taken there by someone else).
+func randomUsername(name string) string {
+	return fmt.Sprintf("%s%03d", strictBase(name, 29), rand.IntN(1000))
+}
+
+// strictBase keeps letters and digits (anything else becomes one "_"), at most n long.
+func strictBase(name string, n int) string {
 	var b strings.Builder
 	for _, r := range name {
 		if !(r < 128 && (unicode.IsLetter(r) || unicode.IsDigit(r))) {
@@ -80,15 +93,14 @@ func strictUsername(name string, id int64) string {
 		}
 		b.WriteRune(r)
 	}
-	suffix := fmt.Sprintf("_r%d", id)
 	base := strings.Trim(b.String(), "_")
-	if len(base) > 32-len(suffix) {
-		base = strings.TrimRight(base[:32-len(suffix)], "_")
+	if len(base) > n {
+		base = strings.TrimRight(base[:n], "_")
 	}
 	if base == "" {
 		base = "u"
 	}
-	return base + suffix
+	return base
 }
 
 // safeUsername makes a name PasarGuard accepts: only a-z A-Z 0-9 - _ @ .,
@@ -528,6 +540,11 @@ func (e *Engine) learnPanelRules(t *task, err error) bool {
 	return false
 }
 
+func unavailable(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.Status == http.StatusServiceUnavailable
+}
+
 func forbidden(err error) bool {
 	var apiErr *APIError
 	return errors.As(err, &apiErr) && apiErr.Status == http.StatusForbidden
@@ -582,7 +599,10 @@ func (e *Engine) runTask(ctx context.Context, t *task) {
 	if t.create {
 		var lastErr error
 		var adopted *PanelUser
-		for i, name := range PanelUsernames(t.rb) {
+		names := PanelUsernames(t.rb)
+		ours := len(names) // names only pgsync uses; random ones after them are not
+		for i := 0; i < len(names); i++ {
+			name := names[i]
 			in := t.desired
 			in.Username = name
 			created, err := e.Panel.CreateUser(ctx, in)
@@ -590,7 +610,7 @@ func (e *Engine) runTask(ctx context.Context, t *task) {
 				// The user exists but the list missed it: adopt it if it is ours
 				// (same UUID, or the "a<name>a" fallback only pgsync creates).
 				if existing, getErr := e.Panel.GetUser(ctx, name); getErr == nil &&
-					existing.ID > 0 && (i > 0 || sameUUID(existing.VlessID, t.rb.UUID)) {
+					existing.ID > 0 && ((i > 0 && i < ours) || sameUUID(existing.VlessID, t.rb.UUID)) {
 					adopted = &existing
 					break
 				}
@@ -605,8 +625,14 @@ func (e *Engine) runTask(ctx context.Context, t *task) {
 				break
 			}
 			lastErr = err
-			if !retryableName(err) {
+			if !retryableName(err) && !unavailable(err) {
 				break
+			}
+			if i < ours && !retryableName(err) {
+				i = ours - 1 // 503 on a name: the panel won't take it, go to random names
+			}
+			if i == len(names)-1 && len(names) < ours+3 {
+				names = append(names, randomUsername(t.rb.Username)) // up to three tries
 			}
 		}
 		if adopted != nil {

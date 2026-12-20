@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +28,7 @@ type fakePanel struct {
 	resets    []int64
 	noReset   bool // refuses usage resets like a reseller panel
 	reseller  bool // also refuses renewals without more volume, and UUID changes
+	rejectAll bool // refuses every name with 503, like a reseller for a taken name
 }
 
 func newFakePanel() *fakePanel {
@@ -65,6 +67,9 @@ func (p *fakePanel) CreateUser(_ context.Context, in UserInput) (PanelUser, erro
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.creates = append(p.creates, in)
+	if p.rejectAll {
+		return PanelUser{}, &APIError{Status: http.StatusServiceUnavailable, Body: `{"detail":"unavailable"}`}
+	}
 	if p.rejectRaw[in.Username] {
 		return PanelUser{}, &APIError{Status: http.StatusUnprocessableEntity, Body: `{"detail":"invalid username"}`}
 	}
@@ -785,9 +790,7 @@ func TestNameRefusedByResellerGetsStrictName(t *testing.T) {
 
 func TestCreateBackOffDoubles(t *testing.T) {
 	e := newEnv(t, RebeccaUser{ID: 1, Username: "x.y", Status: "active", UUID: uuidA})
-	for _, n := range PanelUsernames(RebeccaUser{ID: 1, Username: "x.y"}) {
-		e.panel.rejectRaw[n] = true
-	}
+	e.panel.rejectAll = true
 	now := time.Unix(1_800_000_000, 0)
 	e.engine.Opt.Now = func() time.Time { return now }
 	for i, wait := range []time.Duration{30 * time.Minute, time.Hour, 2 * time.Hour} {
@@ -815,5 +818,29 @@ func TestResellerRenewalAndUUIDChange(t *testing.T) {
 	}
 	if stats = e.run(t); stats.Modified != 0 || stats.Errors != 0 {
 		t.Fatalf("keeps updating: %+v", stats)
+	}
+}
+
+// A name the panel keeps refusing gets three random-digit tries.
+func TestTakenNameGetsRandomDigits(t *testing.T) {
+	e := newEnv(t, RebeccaUser{ID: 1, Username: "kiarash", Status: "active", UUID: uuidA})
+	for _, n := range PanelUsernames(RebeccaUser{ID: 1, Username: "kiarash"}) {
+		e.panel.rejectRaw[n] = true
+	}
+	if stats := e.run(t); stats.Created != 1 {
+		t.Fatalf("stats %+v", stats)
+	}
+	var made string
+	for _, u := range e.panel.users {
+		made = u.Username
+	}
+	if !regexp.MustCompile(`^kiarash\d{3}$`).MatchString(made) {
+		t.Fatalf("created %q", made)
+	}
+	// Refused every time: three random tries, then the back-off.
+	e2 := newEnv(t, RebeccaUser{ID: 1, Username: "kiarash", Status: "active", UUID: uuidA})
+	e2.panel.rejectAll = true
+	if stats := e2.run(t); stats.Errors != 1 || len(e2.panel.creates) != 1+3 { // 503 on its name: straight to the random ones
+		t.Fatalf("stats %+v creates %d", stats, len(e2.panel.creates))
 	}
 }
