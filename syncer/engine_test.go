@@ -26,6 +26,7 @@ type fakePanel struct {
 	modifies  []UserInput
 	resets    []int64
 	noReset   bool // refuses usage resets like a reseller panel
+	reseller  bool // also refuses renewals without more volume, and UUID changes
 }
 
 func newFakePanel() *fakePanel {
@@ -86,6 +87,12 @@ func (p *fakePanel) ModifyUser(_ context.Context, user PanelUser, in UserInput) 
 	u := p.users[user.ID]
 	if u == nil {
 		return &APIError{Status: http.StatusNotFound, Body: `{"detail":"User not found"}`}
+	}
+	if p.reseller && in.UUID != "" && !sameUUID(u.VlessID, in.UUID) {
+		return &APIError{Status: http.StatusForbidden, Body: `{"detail":"change the UUID in the bot"}`}
+	}
+	if p.reseller && in.Expire > u.Expire && in.DataLimit <= u.DataLimit {
+		return &APIError{Status: http.StatusUnprocessableEntity, Body: `{"detail":"renew with more volume"}`}
 	}
 	if in.Status != "" {
 		u.Status = in.Status
@@ -744,5 +751,69 @@ func TestPanelWithoutResetGetsHigherLimitOnRenewal(t *testing.T) {
 	stats = e.run(t)
 	if e.rebecca.users[1].UsedTraffic != 1*gb || stats.Modified != 0 || e.panel.byName("alice").DataLimit != 304*gb {
 		t.Fatalf("after renewal: rebecca %d stats %+v limit %d", e.rebecca.users[1].UsedTraffic, stats, e.panel.byName("alice").DataLimit)
+	}
+}
+
+func TestStrictUsernameForResellerPanels(t *testing.T) {
+	for in, want := range map[string]string{
+		"Lucky.test":                    "Lucky_test_r7",
+		"@PHERIXNET-2":                  "PHERIXNET_2_r7",
+		"..":                            "u_r7",
+		strings.Repeat("abcdefghij", 5): "abcdefghijabcdefghijabcdefghi_r7",
+	} {
+		if got := strictUsername(in, 7); got != want || len(got) > 32 {
+			t.Errorf("strictUsername(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if n := PanelUsernames(RebeccaUser{ID: 7, Username: "Lucky.test"}); n[len(n)-1] != "Lucky_test_r7" {
+		t.Fatalf("names %v", n)
+	}
+	if n := PanelUsernames(RebeccaUser{ID: 7, Username: "plain"}); len(n) != 3 {
+		t.Fatalf("duplicate strict name: %v", n)
+	}
+}
+
+func TestNameRefusedByResellerGetsStrictName(t *testing.T) {
+	e := newEnv(t, RebeccaUser{ID: 1, Username: "Lucky.test", Status: "active", UUID: uuidA})
+	for _, n := range []string{"Lucky.test", "aLucky.testa", "Lucky.test_r1"} {
+		e.panel.rejectRaw[n] = true
+	}
+	if stats := e.run(t); stats.Created != 1 || e.panel.byName("Lucky_test_r1") == nil {
+		t.Fatalf("stats %+v", stats)
+	}
+}
+
+func TestCreateBackOffDoubles(t *testing.T) {
+	e := newEnv(t, RebeccaUser{ID: 1, Username: "x.y", Status: "active", UUID: uuidA})
+	for _, n := range PanelUsernames(RebeccaUser{ID: 1, Username: "x.y"}) {
+		e.panel.rejectRaw[n] = true
+	}
+	now := time.Unix(1_800_000_000, 0)
+	e.engine.Opt.Now = func() time.Time { return now }
+	for i, wait := range []time.Duration{30 * time.Minute, time.Hour, 2 * time.Hour} {
+		e.run(t)
+		if got := e.engine.failUntil[1].Sub(now); got != wait {
+			t.Fatalf("failure %d: back-off %s, want %s", i+1, got, wait)
+		}
+		now = now.Add(wait + time.Second)
+	}
+}
+
+// A reseller panel refuses a renewal without more volume (422) and a UUID
+// change (403): both are learned and the update goes through.
+func TestResellerRenewalAndUUIDChange(t *testing.T) {
+	e := newEnv(t, alice())
+	e.panel.reseller = true
+	e.run(t)
+	e.panel.use("alice", 2*gb)
+	e.rebecca.users[1].Expire += 30 * 86400 // renewed in Rebecca, usage not reset
+	e.rebecca.users[1].UUID = uuidB         // and its UUID revoked
+	stats := e.run(t)
+	u := e.panel.byName("alice")
+	if stats.Errors != 0 || u.Expire != e.rebecca.users[1].Expire || u.DataLimit != 302*gb || u.VlessID != uuidA {
+		t.Fatalf("stats %+v user %+v", stats, u)
+	}
+	if stats = e.run(t); stats.Modified != 0 || stats.Errors != 0 {
+		t.Fatalf("keeps updating: %+v", stats)
 	}
 }

@@ -31,6 +31,7 @@ type PanelClient struct {
 	legacyRoutes atomic.Bool  // panel only has username-based user routes
 	noSort       atomic.Bool  // panel rejected the sort parameter
 	slowPage     atomic.Int64 // smaller page size learned after a timeout (0 = PageSize)
+	badPage      atomic.Int64 // smallest page size that failed (0 = none); pages grow back below it
 }
 
 // APIError is a non-2xx answer from PasarGuard.
@@ -265,7 +266,7 @@ func (c *PanelClient) ListUsers(ctx context.Context) ([]PanelUser, error) {
 	}
 	var all []PanelUser
 	seen := map[int64]bool{}
-	for offset := 0; ; offset += pageSize {
+	for offset := 0; ; {
 		var page struct {
 			Users []panelUserJSON `json:"users"`
 			Total int             `json:"total"`
@@ -299,10 +300,12 @@ func (c *PanelClient) ListUsers(ctx context.Context) ([]PanelUser, error) {
 		tooBig := timedOut(err) || (errors.As(err, &apiErr) && apiErr.Status == http.StatusUnprocessableEntity)
 		if err != nil && tooBig && pageSize > minPage {
 			// The panel can't (or won't) build a page this big: retry it smaller.
+			if bad := c.badPage.Load(); bad == 0 || int64(pageSize) < bad {
+				c.badPage.Store(int64(pageSize))
+			}
 			pageSize = max(pageSize/2, minPage)
 			c.slowPage.Store(int64(pageSize))
-			offset -= pageSize // the loop step adds it back: same offset, smaller page
-			continue
+			continue // same offset, smaller page
 		}
 		if err != nil {
 			return nil, err
@@ -314,8 +317,19 @@ func (c *PanelClient) ListUsers(ctx context.Context) ([]PanelUser, error) {
 				all = append(all, pu)
 			}
 		}
-		if len(page.Users) < pageSize || (page.Total > 0 && offset+pageSize >= page.Total) {
+		end := len(page.Users) < pageSize // a short page is the last one, unless the total says more (a panel capping its pages)
+		if page.Total > 0 {
+			end = offset+len(page.Users) >= page.Total
+		}
+		if end || len(page.Users) == 0 {
 			return all, nil
+		}
+		offset += len(page.Users)
+		// A page that failed once (a slow moment) must not keep a panel on
+		// tiny pages for good: grow again, staying below the size that failed.
+		if grown := pageSize * 2; grown <= max(c.PageSize, minPage) && (c.badPage.Load() == 0 || int64(grown) < c.badPage.Load()) {
+			pageSize = grown
+			c.slowPage.Store(int64(pageSize))
 		}
 	}
 }

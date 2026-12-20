@@ -376,3 +376,37 @@ func TestPanelClientUsesHTTP1(t *testing.T) {
 		t.Fatalf("second request reused a connection: %v conns=%d", err, conns.Load())
 	}
 }
+
+// Pages shrunk by an old failure grow back, staying below a size the panel refuses.
+func TestListUsersGrowsPagesBack(t *testing.T) {
+	var mu sync.Mutex
+	var limits []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/admin/token" {
+			fmt.Fprint(w, `{"access_token":"t"}`)
+			return
+		}
+		var start, n int
+		fmt.Sscan(r.URL.Query().Get("offset"), &start)
+		fmt.Sscan(r.URL.Query().Get("limit"), &n)
+		mu.Lock()
+		limits = append(limits, n)
+		mu.Unlock()
+		if n > 100 {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+		var users []string
+		for i := start; i < start+n && i < 1000; i++ {
+			users = append(users, fmt.Sprintf(`{"id":%d,"username":"u%d"}`, i+1, i))
+		}
+		fmt.Fprintf(w, `{"users":[%s],"total":1000}`, strings.Join(users, ","))
+	}))
+	defer srv.Close()
+	c := NewPanelClient(srv.URL, "a", "b")
+	c.slowPage.Store(5) // left over from a slow moment
+	users, err := c.ListUsers(context.Background())
+	if err != nil || len(users) != 1000 || len(limits) > 25 {
+		t.Fatalf("err=%v users=%d requests=%d limits=%v", err, len(users), len(limits), limits)
+	}
+}

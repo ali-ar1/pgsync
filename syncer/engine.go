@@ -34,7 +34,9 @@ type Engine struct {
 
 	mu        sync.Mutex
 	failUntil map[int64]time.Time // creation back-off per Rebecca user
+	failCount map[int64]int       // failed creates in a row, for the back-off
 	noReset   atomic.Bool         // the panel refuses usage resets (403), learned on the first try
+	noUUID    atomic.Bool         // the panel refuses UUID changes (403)
 }
 
 const createRetryAfter = 30 * time.Minute
@@ -58,7 +60,35 @@ func (e *Engine) now() time.Time {
 // last two, so a user found under them is ours.
 func PanelUsernames(rb RebeccaUser) []string {
 	name := strings.TrimSpace(rb.Username)
-	return []string{name, "a" + name + "a", safeUsername(name, rb.ID)}
+	names := []string{name, "a" + name + "a", safeUsername(name, rb.ID)}
+	if strict := strictUsername(name, rb.ID); strict != names[2] {
+		names = append(names, strict)
+	}
+	return names
+}
+
+// strictUsername is for panels (resellers) that take only 3-32 letters,
+// digits and underscores: anything else becomes one "_".
+func strictUsername(name string, id int64) string {
+	var b strings.Builder
+	for _, r := range name {
+		if !(r < 128 && (unicode.IsLetter(r) || unicode.IsDigit(r))) {
+			r = '_'
+		}
+		if r == '_' && strings.HasSuffix(b.String(), "_") {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	suffix := fmt.Sprintf("_r%d", id)
+	base := strings.Trim(b.String(), "_")
+	if len(base) > 32-len(suffix) {
+		base = strings.TrimRight(base[:32-len(suffix)], "_")
+	}
+	if base == "" {
+		base = "u"
+	}
+	return base + suffix
 }
 
 // safeUsername makes a name PasarGuard accepts: only a-z A-Z 0-9 - _ @ .,
@@ -164,7 +194,7 @@ func needsModify(pg PanelUser, want UserInput) bool {
 	if pg.GroupIDs != nil && !sameIDSet(pg.GroupIDs, want.GroupIDs) {
 		return true
 	}
-	if pg.VlessID != "" && !sameUUID(pg.VlessID, want.UUID) {
+	if want.UUID != "" && pg.VlessID != "" && !sameUUID(pg.VlessID, want.UUID) {
 		return true
 	}
 	return false
@@ -298,6 +328,9 @@ func (e *Engine) RunOnce(ctx context.Context) (Stats, error) {
 		}
 		if e.noReset.Load() {
 			e.raiseInsteadOfReset(t, pg)
+		}
+		if e.noUUID.Load() {
+			t.desired.UUID = ""
 		}
 		t.modify = needsModify(pg, t.desired)
 		tasks = append(tasks, t)
@@ -467,6 +500,34 @@ func (e *Engine) execute(ctx context.Context, tasks []*task) (skipped int) {
 	return skipped
 }
 
+// learnPanelRules reads a refused update from a reseller panel: a renewal
+// refused (422 with a later expire) means usage can't be reset there, so a
+// renewal must raise the limit too; a UUID change refused (403) means the
+// panel keeps its own UUID. It reports whether t.desired changed for a retry.
+func (e *Engine) learnPanelRules(t *task, err error) bool {
+	var apiErr *APIError
+	if err == nil || !errors.As(err, &apiErr) || t.desired.DataLimit < 0 {
+		return false
+	}
+	pg := *t.panel
+	switch {
+	case apiErr.Status == http.StatusUnprocessableEntity && t.desired.Expire > pg.Expire+60:
+		if !e.noReset.Swap(true) {
+			e.logf("the panel refuses renewals without more volume; raising data limits instead of resetting usage")
+		}
+		before := t.desired.DataLimit
+		e.raiseInsteadOfReset(t, pg)
+		return t.desired.DataLimit != before
+	case apiErr.Status == http.StatusForbidden && t.desired.UUID != "" && pg.VlessID != "" && !sameUUID(pg.VlessID, t.desired.UUID):
+		if !e.noUUID.Swap(true) {
+			e.logf("the panel refuses UUID changes; leaving its UUIDs as they are")
+		}
+		t.desired.UUID = ""
+		return true
+	}
+	return false
+}
+
 func forbidden(err error) bool {
 	var apiErr *APIError
 	return errors.As(err, &apiErr) && apiErr.Status == http.StatusForbidden
@@ -485,6 +546,9 @@ func (e *Engine) raiseInsteadOfReset(t *task, pg PanelUser) {
 		t.desired.DataLimit = max(t.desired.DataLimit, pg.UsedTraffic+e.Opt.DataLimit)
 	}
 	t.desired.DataLimit = max(t.desired.DataLimit, pg.DataLimit)
+	if renew && t.desired.DataLimit <= pg.DataLimit {
+		t.desired.DataLimit = pg.DataLimit + 1<<30 // a renewal there must add volume: 1 GB when the room is already enough
+	}
 }
 
 func conflict(err error) bool {
@@ -559,12 +623,21 @@ func (e *Engine) runTask(ctx context.Context, t *task) {
 			t.failed = true
 			e.mu.Lock()
 			if e.failUntil == nil {
-				e.failUntil = map[int64]time.Time{}
+				e.failUntil, e.failCount = map[int64]time.Time{}, map[int64]int{}
 			}
-			e.failUntil[t.rb.ID] = e.now().Add(createRetryAfter)
+			// Doubling back-off (30m up to 16h): users a panel keeps refusing must
+			// not take every create slot from the ones it would accept.
+			e.failCount[t.rb.ID]++
+			wait := createRetryAfter << min(e.failCount[t.rb.ID]-1, 5)
+			e.failUntil[t.rb.ID] = e.now().Add(wait)
 			e.mu.Unlock()
-			e.logf("create %q failed (retry in %s): %v", t.rb.Username, createRetryAfter, lastErr)
+			e.logf("create %q failed (retry in %s): %v", t.rb.Username, wait, lastErr)
 			return
+		}
+		if t.created || t.adopted {
+			e.mu.Lock()
+			delete(e.failCount, t.rb.ID)
+			e.mu.Unlock()
 		}
 		if t.created {
 			// Created users start active; mirror a disabled Rebecca status right away.
@@ -586,7 +659,14 @@ func (e *Engine) runTask(ctx context.Context, t *task) {
 		}
 	}
 	if t.modify && t.panel != nil {
-		if err := e.Panel.ModifyUser(ctx, *t.panel, t.desired); err != nil {
+		err := e.Panel.ModifyUser(ctx, *t.panel, t.desired)
+		for range 2 { // one retry per rule learned (a UUID refusal can hide a renewal refusal)
+			if !e.learnPanelRules(t, err) || !needsModify(*t.panel, t.desired) {
+				break
+			}
+			err = e.Panel.ModifyUser(ctx, *t.panel, t.desired)
+		}
+		if err != nil {
 			t.failed = true
 			e.logf("update %q failed: %v", t.panel.Username, err)
 		} else {
