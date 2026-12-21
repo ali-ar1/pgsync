@@ -410,3 +410,35 @@ func TestListUsersGrowsPagesBack(t *testing.T) {
 		t.Fatalf("err=%v users=%d requests=%d limits=%v", err, len(users), len(limits), limits)
 	}
 }
+
+// A passing server failure is retried; it does not shrink the page or fail the listing.
+func TestListUsersRetriesPassingFailures(t *testing.T) {
+	pageRetryWait = time.Millisecond
+	defer func() { pageRetryWait = 5 * time.Second }()
+	var mu sync.Mutex
+	var calls int
+	var limits []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/admin/token" {
+			fmt.Fprint(w, `{"access_token":"t"}`)
+			return
+		}
+		mu.Lock()
+		calls++
+		n := calls
+		limits = append(limits, r.URL.Query().Get("limit"))
+		mu.Unlock()
+		if n <= 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `{"detail":"later"}`)
+			return
+		}
+		fmt.Fprint(w, `{"users":[{"id":1,"username":"a"}],"total":1}`)
+	}))
+	defer srv.Close()
+	c := NewPanelClient(srv.URL, "a", "b")
+	users, err := c.ListUsers(context.Background())
+	if err != nil || len(users) != 1 || limits[len(limits)-1] != "500" {
+		t.Fatalf("err=%v users=%d limits=%v", err, len(users), limits)
+	}
+}

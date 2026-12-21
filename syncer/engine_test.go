@@ -26,9 +26,10 @@ type fakePanel struct {
 	creates   []UserInput
 	modifies  []UserInput
 	resets    []int64
-	noReset   bool // refuses usage resets like a reseller panel
-	reseller  bool // also refuses renewals without more volume, and UUID changes
-	rejectAll bool // refuses every name with 503, like a reseller for a taken name
+	noReset   bool   // refuses usage resets like a reseller panel
+	reseller  bool   // also refuses renewals without more volume, and UUID changes
+	rejectAll bool   // refuses every name with 503, like a reseller for a taken name
+	takenUUID string // a UUID another service on the panel already uses (409)
 }
 
 func newFakePanel() *fakePanel {
@@ -67,6 +68,9 @@ func (p *fakePanel) CreateUser(_ context.Context, in UserInput) (PanelUser, erro
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.creates = append(p.creates, in)
+	if in.UUID != "" && in.UUID == p.takenUUID {
+		return PanelUser{}, &APIError{Status: http.StatusConflict, Body: `{"detail":"UUID taken"}`}
+	}
 	if p.rejectAll {
 		return PanelUser{}, &APIError{Status: http.StatusServiceUnavailable, Body: `{"detail":"unavailable"}`}
 	}
@@ -842,5 +846,39 @@ func TestTakenNameGetsRandomDigits(t *testing.T) {
 	e2.panel.rejectAll = true
 	if stats := e2.run(t); stats.Errors != 1 || len(e2.panel.creates) != 1+3 { // 503 on its name: straight to the random ones
 		t.Fatalf("stats %+v creates %d", stats, len(e2.panel.creates))
+	}
+}
+
+// On a reseller panel only real renewals (both higher, by whole days) are
+// sent; a few hours more or a new Rebecca limit keep the panel's values.
+func TestResellerKeepsValuesWithoutRealRenewal(t *testing.T) {
+	e := newEnv(t, alice())
+	e.panel.reseller = true
+	e.engine.noReset.Store(true)
+	e.run(t)
+	e.rebecca.users[1].Expire += 3 * 3600 // a few hours: not a renewal there
+	e.engine.Opt.DataLimit = 200 * gb     // and a lower limit
+	if stats := e.run(t); stats.Modified != 0 || stats.Errors != 0 {
+		t.Fatalf("stats %+v", stats)
+	}
+	if u := e.panel.byName("alice"); u.DataLimit != 300*gb || u.Expire != 1_900_000_000 {
+		t.Fatalf("panel values changed: %+v", u)
+	}
+	e.rebecca.users[1].Status = "disabled" // status still mirrors
+	if stats := e.run(t); stats.Disabled != 1 || e.panel.byName("alice").Status != "disabled" {
+		t.Fatalf("status not mirrored: %+v", stats)
+	}
+}
+
+// A UUID already used by another service on the panel: created with the
+// panel's own UUID, and not changed afterwards.
+func TestTakenUUIDCreatesWithPanelUUID(t *testing.T) {
+	e := newEnv(t, alice())
+	e.panel.takenUUID = uuidA
+	if stats := e.run(t); stats.Created != 1 || stats.Errors != 0 || e.panel.byName("alice").VlessID != "" {
+		t.Fatalf("stats %+v", stats)
+	}
+	if stats := e.run(t); stats.Modified != 0 || stats.Errors != 0 {
+		t.Fatalf("keeps changing the UUID: %+v", stats)
 	}
 }

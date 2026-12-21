@@ -280,10 +280,10 @@ func (c *PanelClient) ListUsers(ctx context.Context) ([]PanelUser, error) {
 		if sorted {
 			query += "&sort=created_at"
 		}
-		err := c.do(ctx, http.MethodGet, query, nil, &page)
+		err := c.getPage(ctx, query, &page)
 		timedOut := func(err error) bool {
 			var netErr net.Error
-			return errors.As(err, &netErr) && netErr.Timeout() && ctx.Err() == nil
+			return errors.As(err, &netErr) && netErr.Timeout() && ctx.Err() == nil && !transient(err)
 		}
 		var apiErr *APIError
 		rejected := errors.As(err, &apiErr) && (apiErr.Status == http.StatusBadRequest || apiErr.Status == http.StatusUnprocessableEntity)
@@ -292,7 +292,7 @@ func (c *PanelClient) ListUsers(ctx context.Context) ([]PanelUser, error) {
 			// never answer a request with a parameter they don't know.
 			c.noSort.Store(true)
 			wasTimeout := timedOut(err)
-			err = c.do(ctx, http.MethodGet, path, nil, &page)
+			err = c.getPage(ctx, path, &page)
 			if wasTimeout && timedOut(err) {
 				c.noSort.Store(false) // just slow, not the sort: keep sorting
 			}
@@ -332,6 +332,36 @@ func (c *PanelClient) ListUsers(ctx context.Context) ([]PanelUser, error) {
 			c.slowPage.Store(int64(pageSize))
 		}
 	}
+}
+
+// pageRetries is how often one page is retried after a passing network or
+// server failure, so one blip does not cost a whole listing.
+const pageRetries = 3
+
+var pageRetryWait = 5 * time.Second
+
+func (c *PanelClient) getPage(ctx context.Context, path string, out any) error {
+	err := c.do(ctx, http.MethodGet, path, nil, out)
+	for try := 0; try < pageRetries && transient(err); try++ {
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(pageRetryWait):
+		}
+		err = c.do(ctx, http.MethodGet, path, nil, out)
+	}
+	return err
+}
+
+// transient: the panel could not be reached (dial) or failed on its side
+// (5xx). Not a sign the page is too big.
+func transient(err error) bool {
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" {
+		return true
+	}
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.Status >= 500
 }
 
 // GroupIDs returns the id of every group on the panel.

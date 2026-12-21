@@ -527,9 +527,9 @@ func (e *Engine) learnPanelRules(t *task, err error) bool {
 		if !e.noReset.Swap(true) {
 			e.logf("the panel refuses renewals without more volume; raising data limits instead of resetting usage")
 		}
-		before := t.desired.DataLimit
+		before := t.desired
 		e.raiseInsteadOfReset(t, pg)
-		return t.desired.DataLimit != before
+		return t.desired.DataLimit != before.DataLimit || t.desired.Expire != before.Expire
 	case apiErr.Status == http.StatusForbidden && t.desired.UUID != "" && pg.VlessID != "" && !sameUUID(pg.VlessID, t.desired.UUID):
 		if !e.noUUID.Swap(true) {
 			e.logf("the panel refuses UUID changes; leaving its UUIDs as they are")
@@ -558,14 +558,15 @@ func (e *Engine) raiseInsteadOfReset(t *task, pg PanelUser) {
 	if t.reset = false; e.Opt.DataLimit <= 0 || t.desired.DataLimit < 0 {
 		return // unlimited, or an orphan being disabled
 	}
-	renew := t.desired.Expire > pg.Expire+60
-	if renew || pg.UsedTraffic >= e.Opt.ResetAt && e.Opt.ResetAt > 0 || pg.Status == "limited" || t.st.RebeccaUsedAfter > t.rb.UsedTraffic {
-		t.desired.DataLimit = max(t.desired.DataLimit, pg.UsedTraffic+e.Opt.DataLimit)
+	// Such panels take a new volume or expire only as a renewal: both higher,
+	// by whole days. Anything else would be refused, so the panel's own
+	// values stay (status changes still go through).
+	if pg.Expire <= 0 || pg.DataLimit <= 0 || t.desired.Expire < pg.Expire+86400 {
+		t.desired.DataLimit, t.desired.Expire = pg.DataLimit, pg.Expire
+		return
 	}
-	t.desired.DataLimit = max(t.desired.DataLimit, pg.DataLimit)
-	if renew && t.desired.DataLimit <= pg.DataLimit {
-		t.desired.DataLimit = pg.DataLimit + 1<<30 // a renewal there must add volume: 1 GB when the room is already enough
-	}
+	// Fresh room for the new period; at least 1 GB more, as a renewal must add volume.
+	t.desired.DataLimit = max(t.desired.DataLimit, pg.UsedTraffic+e.Opt.DataLimit, pg.DataLimit+1<<30)
 }
 
 func conflict(err error) bool {
@@ -609,10 +610,19 @@ func (e *Engine) runTask(ctx context.Context, t *task) {
 			if err != nil && conflict(err) {
 				// The user exists but the list missed it: adopt it if it is ours
 				// (same UUID, or the "a<name>a" fallback only pgsync creates).
-				if existing, getErr := e.Panel.GetUser(ctx, name); getErr == nil &&
-					existing.ID > 0 && ((i > 0 && i < ours) || sameUUID(existing.VlessID, t.rb.UUID)) {
+				existing, getErr := e.Panel.GetUser(ctx, name)
+				if getErr == nil && existing.ID > 0 && ((i > 0 && i < ours) || sameUUID(existing.VlessID, t.rb.UUID)) {
 					adopted = &existing
 					break
+				}
+				if getErr != nil && in.UUID != "" {
+					// The name is free, so the UUID is taken (by another service on
+					// a reseller panel): let the panel pick one, and keep it.
+					in.UUID = ""
+					if !e.noUUID.Swap(true) {
+						e.logf("a UUID is taken on the panel; users there keep the UUID the panel gives them")
+					}
+					created, err = e.Panel.CreateUser(ctx, in)
 				}
 			}
 			if err == nil {
@@ -687,7 +697,11 @@ func (e *Engine) runTask(ctx context.Context, t *task) {
 	if t.modify && t.panel != nil {
 		err := e.Panel.ModifyUser(ctx, *t.panel, t.desired)
 		for range 2 { // one retry per rule learned (a UUID refusal can hide a renewal refusal)
-			if !e.learnPanelRules(t, err) || !needsModify(*t.panel, t.desired) {
+			if !e.learnPanelRules(t, err) {
+				break
+			}
+			if !needsModify(*t.panel, t.desired) {
+				err = nil // nothing the panel would take is left to change
 				break
 			}
 			err = e.Panel.ModifyUser(ctx, *t.panel, t.desired)
