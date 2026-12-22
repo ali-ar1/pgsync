@@ -68,7 +68,7 @@ func NewPanelClient(baseURL, username, password string) *PanelClient {
 		Username: username,
 		Password: password,
 		HTTP:     &http.Client{Timeout: 60 * time.Second, Transport: transport},
-		PageSize: 500,
+		PageSize: 100, // a reseller gateway asked for 100; with parallel pages that is fast enough everywhere
 	}
 }
 
@@ -260,7 +260,7 @@ const minPage = 5
 func (c *PanelClient) ListUsers(ctx context.Context) ([]PanelUser, error) {
 	pageSize := c.PageSize
 	if pageSize <= 0 {
-		pageSize = 500
+		pageSize = 100
 	}
 	if learned := int(c.slowPage.Load()); learned > 0 {
 		pageSize = learned

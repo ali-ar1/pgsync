@@ -289,6 +289,7 @@ func TestListUsersShrinksPagesOnTimeout(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := NewPanelClient(srv.URL, "a", "b")
+	c.PageSize = 500
 	c.HTTP.Timeout = 100 * time.Millisecond
 	users, err := c.ListUsers(context.Background())
 	if err != nil || len(users) != 300 {
@@ -438,7 +439,7 @@ func TestListUsersRetriesPassingFailures(t *testing.T) {
 	defer srv.Close()
 	c := NewPanelClient(srv.URL, "a", "b")
 	users, err := c.ListUsers(context.Background())
-	if err != nil || len(users) != 1 || limits[len(limits)-1] != "500" {
+	if err != nil || len(users) != 1 || limits[len(limits)-1] != "100" {
 		t.Fatalf("err=%v users=%d limits=%v", err, len(users), limits)
 	}
 }
