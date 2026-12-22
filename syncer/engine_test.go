@@ -30,6 +30,8 @@ type fakePanel struct {
 	reseller  bool   // also refuses renewals without more volume, and UUID changes
 	rejectAll bool   // refuses every name with 503, like a reseller for a taken name
 	takenUUID string // a UUID another service on the panel already uses (409)
+	hang      bool   // creates never answer (until the caller gives up)
+	pending   bool   // updates refused with 422, like a reseller's pending change
 }
 
 func newFakePanel() *fakePanel {
@@ -64,7 +66,11 @@ func (p *fakePanel) GetUser(_ context.Context, username string) (PanelUser, erro
 	return PanelUser{}, &APIError{Status: http.StatusNotFound, Body: `{"detail":"User not found"}`}
 }
 
-func (p *fakePanel) CreateUser(_ context.Context, in UserInput) (PanelUser, error) {
+func (p *fakePanel) CreateUser(ctx context.Context, in UserInput) (PanelUser, error) {
+	if p.hang {
+		<-ctx.Done()
+		return PanelUser{}, ctx.Err()
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.creates = append(p.creates, in)
@@ -96,6 +102,9 @@ func (p *fakePanel) ModifyUser(_ context.Context, user PanelUser, in UserInput) 
 	u := p.users[user.ID]
 	if u == nil {
 		return &APIError{Status: http.StatusNotFound, Body: `{"detail":"User not found"}`}
+	}
+	if p.pending {
+		return &APIError{Status: http.StatusUnprocessableEntity, Body: `{"detail":"follow up the previous change first"}`}
 	}
 	if p.reseller && in.UUID != "" && !sameUUID(u.VlessID, in.UUID) {
 		return &APIError{Status: http.StatusForbidden, Body: `{"detail":"change the UUID in the bot"}`}
@@ -880,5 +889,32 @@ func TestTakenUUIDCreatesWithPanelUUID(t *testing.T) {
 	}
 	if stats := e.run(t); stats.Modified != 0 || stats.Errors != 0 {
 		t.Fatalf("keeps changing the UUID: %+v", stats)
+	}
+}
+
+// A create cut by the cycle's own deadline is not the panel refusing it: no back-off, no error.
+func TestCreateCutByDeadlineIsNotAFailure(t *testing.T) {
+	e := newEnv(t, alice())
+	e.panel.hang = true
+	ctx, cancel := context.WithTimeout(context.Background(), tailReserve+100*time.Millisecond)
+	defer cancel()
+	stats, err := e.engine.RunOnce(ctx)
+	if err != nil || stats.Errors != 0 || len(e.engine.failUntil) != 0 {
+		t.Fatalf("err=%v stats=%+v backoff=%v", err, stats, e.engine.failUntil)
+	}
+}
+
+// An update the panel refuses with 422 is not sent again every cycle.
+func TestRefusedUpdateBacksOff(t *testing.T) {
+	e := newEnv(t, alice())
+	e.run(t)
+	e.panel.pending = true
+	e.rebecca.users[1].Status = "disabled"
+	if stats := e.run(t); stats.Errors != 1 {
+		t.Fatalf("first: %+v", stats)
+	}
+	before := len(e.panel.modifies)
+	if stats := e.run(t); stats.Errors != 0 || stats.Skipped != 1 || len(e.panel.modifies) != before {
+		t.Fatalf("retried at once: %+v", stats)
 	}
 }

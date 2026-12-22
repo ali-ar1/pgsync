@@ -36,8 +36,10 @@ type Engine struct {
 	mu        sync.Mutex
 	failUntil map[int64]time.Time // creation back-off per Rebecca user
 	failCount map[int64]int       // failed creates in a row, for the back-off
-	noReset   atomic.Bool         // the panel refuses usage resets (403), learned on the first try
-	noUUID    atomic.Bool         // the panel refuses UUID changes (403)
+	modUntil  map[int64]time.Time // update back-off per panel user id, after a 422
+	modCount  map[int64]int
+	noReset   atomic.Bool // the panel refuses usage resets (403), learned on the first try
+	noUUID    atomic.Bool // the panel refuses UUID changes (403)
 }
 
 const createRetryAfter = 30 * time.Minute
@@ -216,6 +218,11 @@ func needsModify(pg PanelUser, want UserInput) bool {
 func (e *Engine) RunOnce(ctx context.Context) (Stats, error) {
 	started := e.now()
 	stats := Stats{}
+	e.mu.Lock()
+	if e.modUntil == nil {
+		e.modUntil, e.modCount = map[int64]time.Time{}, map[int64]int{}
+	}
+	e.mu.Unlock()
 
 	states, err := e.State.Load(ctx)
 	if err != nil {
@@ -345,6 +352,15 @@ func (e *Engine) RunOnce(ctx context.Context) (Stats, error) {
 			t.desired.UUID = ""
 		}
 		t.modify = needsModify(pg, t.desired)
+		if t.modify {
+			e.mu.Lock()
+			until := e.modUntil[pg.ID]
+			e.mu.Unlock()
+			if now.Before(until) {
+				t.modify = false
+				stats.Skipped++
+			}
+		}
 		tasks = append(tasks, t)
 	}
 
@@ -655,6 +671,9 @@ func (e *Engine) runTask(ctx context.Context, t *task) {
 			e.logf("%q already existed in PasarGuard as %q; adopted it", t.rb.Username, adopted.Username)
 			lastErr = nil
 		}
+		if lastErr != nil && ctx.Err() != nil {
+			return // cut by the cycle's own deadline: not the panel's answer, try again next cycle
+		}
 		if lastErr != nil {
 			t.failed = true
 			e.mu.Lock()
@@ -706,13 +725,37 @@ func (e *Engine) runTask(ctx context.Context, t *task) {
 			}
 			err = e.Panel.ModifyUser(ctx, *t.panel, t.desired)
 		}
-		if err != nil {
+		var apiErr *APIError
+		switch {
+		case err != nil && ctx.Err() != nil:
+			// cut by the cycle's deadline: try again next cycle
+		case err != nil:
 			t.failed = true
-			e.logf("update %q failed: %v", t.panel.Username, err)
-		} else {
+			wait := ""
+			if errors.As(err, &apiErr) && apiErr.Status == http.StatusUnprocessableEntity {
+				// Refused as it stands (e.g. a reseller's pending change): retrying
+				// every cycle only adds to the panel's queue, so back off.
+				wait = fmt.Sprintf(" (retry in %s)", e.backOff(e.modUntil, e.modCount, t.panel.ID))
+			}
+			e.logf("update %q failed%s: %v", t.panel.Username, wait, err)
+		default:
 			t.modified = true
+			e.mu.Lock()
+			delete(e.modCount, t.panel.ID)
+			e.mu.Unlock()
 		}
 	}
+}
+
+// backOff records one more failure for key and returns the wait before the
+// next try: 30m doubling up to 16h.
+func (e *Engine) backOff(until map[int64]time.Time, count map[int64]int, key int64) time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	count[key]++
+	wait := createRetryAfter << min(count[key]-1, 5)
+	until[key] = e.now().Add(wait)
+	return wait
 }
 
 // PanelOrphans returns the PasarGuard users that belong to no current

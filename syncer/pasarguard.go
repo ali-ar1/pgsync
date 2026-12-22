@@ -25,6 +25,7 @@ type PanelClient struct {
 	Password string
 	HTTP     *http.Client
 	PageSize int
+	Parallel int // pages fetched at once once the total is known (0 or 1 = one by one)
 
 	mu           sync.Mutex
 	token        string
@@ -324,6 +325,11 @@ func (c *PanelClient) ListUsers(ctx context.Context) ([]PanelUser, error) {
 		if end || len(page.Users) == 0 {
 			return all, nil
 		}
+		if offset == 0 && page.Total > 0 && c.Parallel > 1 {
+			// A slow panel with small pages: thousands of pages one by one take
+			// longer than a cycle. Fetch the rest at once, page size as it is now.
+			return c.listRest(ctx, all, seen, len(page.Users), pageSize, page.Total)
+		}
 		offset += len(page.Users)
 		// A page that failed once (a slow moment) must not keep a panel on
 		// tiny pages for good: grow again, staying below the size that failed.
@@ -334,6 +340,50 @@ func (c *PanelClient) ListUsers(ctx context.Context) ([]PanelUser, error) {
 	}
 }
 
+func (c *PanelClient) listRest(ctx context.Context, all []PanelUser, seen map[int64]bool, step, limit, total int) ([]PanelUser, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var mu sync.Mutex
+	var firstErr error
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, c.Parallel)
+	for offset := step; offset < total; offset += step {
+		slots <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() { <-slots; wg.Done() }()
+			var page struct {
+				Users []panelUserJSON `json:"users"`
+			}
+			path := fmt.Sprintf("/api/users?offset=%d&limit=%d", offset, limit)
+			if !c.noSort.Load() {
+				path += "&sort=created_at"
+			}
+			err := c.getPage(ctx, path, &page)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+					cancel()
+				}
+				return
+			}
+			for _, u := range page.Users {
+				if pu := u.toPanelUser(); !seen[pu.ID] {
+					seen[pu.ID] = true
+					all = append(all, pu)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return all, nil
+}
+
 // pageRetries is how often one page is retried after a passing network or
 // server failure, so one blip does not cost a whole listing.
 const pageRetries = 3
@@ -342,15 +392,27 @@ var pageRetryWait = 5 * time.Second
 
 func (c *PanelClient) getPage(ctx context.Context, path string, out any) error {
 	err := c.do(ctx, http.MethodGet, path, nil, out)
-	for try := 0; try < pageRetries && transient(err); try++ {
+	for try := 0; try < pageRetries && (transient(err) || forbiddenErr(err)); try++ {
 		select {
 		case <-ctx.Done():
 			return err
 		case <-time.After(pageRetryWait):
 		}
+		if forbiddenErr(err) {
+			// A reseller gateway answers some reads with 403 "account
+			// ownership differs" now and then: sign in again and retry.
+			if loginErr := c.Login(ctx); loginErr != nil {
+				return err
+			}
+		}
 		err = c.do(ctx, http.MethodGet, path, nil, out)
 	}
 	return err
+}
+
+func forbiddenErr(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.Status == http.StatusForbidden
 }
 
 // transient: the panel could not be reached (dial) or failed on its side

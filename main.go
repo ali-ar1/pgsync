@@ -450,7 +450,7 @@ func run(ctx context.Context, envPath string, mode string) error {
 			return nil, fmt.Errorf("create state table: %w", err)
 		}
 		return &syncer.Engine{
-			Panel:   syncer.NewPanelClient(p.URL, p.User, p.Pass),
+			Panel:   panelClient(p, int(intSetting(v, keyConcurrency, 8))),
 			Rebecca: syncer.RebeccaDB{DB: rebeccaDB},
 			State:   state,
 			Opt: syncer.Options{
@@ -543,4 +543,12 @@ func run(ctx context.Context, envPath string, mode string) error {
 		case <-time.After(interval):
 		}
 	}
+}
+
+// panelClient reads a panel's pages with as many requests at once as it
+// may take user changes.
+func panelClient(p panelConf, concurrency int) *syncer.PanelClient {
+	c := syncer.NewPanelClient(p.URL, p.User, p.Pass)
+	c.Parallel = cmp.Or(p.Parallel, concurrency)
+	return c
 }

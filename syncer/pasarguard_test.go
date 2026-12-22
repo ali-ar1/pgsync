@@ -442,3 +442,47 @@ func TestListUsersRetriesPassingFailures(t *testing.T) {
 		t.Fatalf("err=%v users=%d limits=%v", err, len(users), limits)
 	}
 }
+
+// Once the total is known, the other pages are fetched at once; a passing
+// 403 ("account ownership differs") is retried after signing in again.
+func TestListUsersFetchesPagesInParallel(t *testing.T) {
+	pageRetryWait = time.Millisecond
+	defer func() { pageRetryWait = 5 * time.Second }()
+	var inFlight, peak, logins atomic.Int32
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/admin/token" {
+			logins.Add(1)
+			fmt.Fprint(w, `{"access_token":"t"}`)
+			return
+		}
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+		}
+		var start int
+		fmt.Sscan(r.URL.Query().Get("offset"), &start)
+		forbid := false
+		if start == 50 {
+			once.Do(func() { forbid = true })
+		}
+		if forbid {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"detail":"ownership"}`)
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+		var users []string
+		for i := start; i < start+5 && i < 200; i++ { // the panel gives 5 per page whatever is asked
+			users = append(users, fmt.Sprintf(`{"id":%d,"username":"u%d"}`, i+1, i))
+		}
+		fmt.Fprintf(w, `{"users":[%s],"total":200}`, strings.Join(users, ","))
+	}))
+	defer srv.Close()
+	c := NewPanelClient(srv.URL, "a", "b")
+	c.Parallel = 8
+	users, err := c.ListUsers(context.Background())
+	if err != nil || len(users) != 200 || peak.Load() < 2 || logins.Load() < 2 {
+		t.Fatalf("err=%v users=%d peak=%d logins=%d", err, len(users), peak.Load(), logins.Load())
+	}
+}
