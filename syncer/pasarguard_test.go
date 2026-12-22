@@ -189,6 +189,7 @@ func TestCreateAndModifyPayloads(t *testing.T) {
 	if mod["status"] != "disabled" || mod["data_limit"] != nil || mod["expire"] != nil || mod["username"] != nil || mod["proxy_settings"] != nil {
 		t.Fatalf("partial modify body = %v", mod)
 	}
+	created.Expire = 1900000000 // as the panel has it; removing the expiry must send 0
 	if err := c.ModifyUser(context.Background(), created, UserInput{Status: "active", DataLimit: 1, Expire: 0}); err != nil {
 		t.Fatal(err)
 	}
@@ -485,5 +486,61 @@ func TestListUsersFetchesPagesInParallel(t *testing.T) {
 	users, err := c.ListUsers(context.Background())
 	if err != nil || len(users) != 200 || peak.Load() < 2 || logins.Load() < 2 {
 		t.Fatalf("err=%v users=%d peak=%d logins=%d", err, len(users), peak.Load(), logins.Load())
+	}
+}
+
+// An update sends only the fields that change: a reseller gateway reads any
+// volume or expire as a renewal.
+func TestModifyUserSendsOnlyChanges(t *testing.T) {
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/admin/token" {
+			fmt.Fprint(w, `{"access_token":"t"}`)
+			return
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		fmt.Fprint(w, `{}`)
+	}))
+	defer srv.Close()
+	c := NewPanelClient(srv.URL, "a", "b")
+	pg := PanelUser{ID: 7, Username: "u", Status: "active", DataLimit: 300, Expire: 1_900_000_000, VlessID: "11111111-2222-3333-4444-555555555555", GroupIDs: []int64{1}}
+	in := UserInput{Status: "disabled", DataLimit: 300, Expire: 1_900_000_030, GroupIDs: []int64{1}, UUID: pg.VlessID}
+	if err := c.ModifyUser(context.Background(), pg, in); err != nil {
+		t.Fatal(err)
+	}
+	if len(body) != 1 || body["status"] != "disabled" {
+		t.Fatalf("sent %v", body)
+	}
+}
+
+// A page that times out while the rest are fetched at once is tried again.
+func TestParallelPageTimeoutIsRetried(t *testing.T) {
+	var slowOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/admin/token" {
+			fmt.Fprint(w, `{"access_token":"t"}`)
+			return
+		}
+		var start int
+		fmt.Sscan(r.URL.Query().Get("offset"), &start)
+		if start == 20 {
+			slow := false
+			slowOnce.Do(func() { slow = true })
+			if slow {
+				time.Sleep(300 * time.Millisecond)
+			}
+		}
+		var users []string
+		for i := start; i < start+10 && i < 50; i++ {
+			users = append(users, fmt.Sprintf(`{"id":%d,"username":"u%d"}`, i+1, i))
+		}
+		fmt.Fprintf(w, `{"users":[%s],"total":50}`, strings.Join(users, ","))
+	}))
+	defer srv.Close()
+	c := NewPanelClient(srv.URL, "a", "b")
+	c.PageSize, c.Parallel = 10, 4
+	c.HTTP.Timeout = 100 * time.Millisecond
+	if users, err := c.ListUsers(context.Background()); err != nil || len(users) != 50 {
+		t.Fatalf("err=%v users=%d", err, len(users))
 	}
 }

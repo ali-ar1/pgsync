@@ -360,6 +360,9 @@ func (c *PanelClient) listRest(ctx context.Context, all []PanelUser, seen map[in
 				path += "&sort=created_at"
 			}
 			err := c.getPage(ctx, path, &page)
+			for try := 0; try < 2 && isTimeout(err) && ctx.Err() == nil; try++ {
+				err = c.getPage(ctx, path, &page) // one slow page must not cost the whole listing
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -408,6 +411,11 @@ func (c *PanelClient) getPage(ctx context.Context, path string, out any) error {
 		err = c.do(ctx, http.MethodGet, path, nil, out)
 	}
 	return err
+}
+
+func isTimeout(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func forbiddenErr(err error) bool {
@@ -560,6 +568,23 @@ func (c *PanelClient) userCall(ctx context.Context, method string, user PanelUse
 
 // ModifyUser updates status/limit/expire/groups/uuid of an existing user.
 func (c *PanelClient) ModifyUser(ctx context.Context, user PanelUser, in UserInput) error {
+	// Send only what changes: a reseller gateway reads any volume or expire in
+	// the request as a renewal, even when the value is the one it has.
+	if in.Status == user.Status {
+		in.Status = ""
+	}
+	if in.DataLimit == user.DataLimit {
+		in.DataLimit = -1
+	}
+	if in.Expire >= 0 && in.Expire-user.Expire <= 60 && user.Expire-in.Expire <= 60 {
+		in.Expire = -1
+	}
+	if in.GroupIDs != nil && user.GroupIDs != nil && sameIDSet(in.GroupIDs, user.GroupIDs) {
+		in.GroupIDs = nil
+	}
+	if in.UUID != "" && sameUUID(user.VlessID, in.UUID) {
+		in.UUID = ""
+	}
 	return c.userCall(ctx, http.MethodPut, user, "", userPayload(in, false))
 }
 
